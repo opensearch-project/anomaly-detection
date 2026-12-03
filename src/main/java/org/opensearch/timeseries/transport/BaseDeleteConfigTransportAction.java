@@ -140,9 +140,8 @@ public abstract class BaseDeleteConfigTransportAction<TaskCacheManagerType exten
     private void deleteConfigIfNotRunning(String configId, ActionListener<DeleteResponse> listener) {
         pluginClient.get(new GetRequest(configIndexName, configId), ActionListener.wrap(configResponse -> {
             if (!configResponse.isExists()) {
+                // A config written without a refresh may not be visible yet, so the running checks below still apply
                 LOG.info("Can't find config {}", configId);
-                taskManager.deleteTasks(configId, () -> deleteJobDoc(configId, listener), listener);
-                return;
             }
 
             // Check if there is a realtime job or batch analysis task running

@@ -231,6 +231,24 @@ public class DeleteAnomalyDetectorTests extends AbstractTimeSeriesTest {
         verify(future).onFailure(any(RuntimeException.class));
     }
 
+    public void testDeleteADTransportAction_JobRunningWhenTheConfigIsNotVisibleYet() {
+        // A config written without a refresh can be missing from the get while its job already runs.
+        when(clusterService.state()).thenReturn(createClusterState());
+        future = mock(PlainActionFuture.class);
+        DeleteConfigRequest request = new DeleteConfigRequest("1234", ADIndex.CONFIG.getIndexName());
+        setupMocks(true, false, false, false);
+        doAnswer(invocation -> {
+            ((ActionListener<GetResponse>) invocation.getArguments()[1]).onResponse(createJobGetResponse("1234", true, true, false));
+            return null;
+        }).when(client).get(any(), any());
+
+        action.doExecute(mock(Task.class), request, future);
+
+        verify(future).onFailure(any(OpenSearchStatusException.class));
+        verify(client, never()).delete(any(), any());
+        verify(adTaskManager, never()).deleteTasks(any(), any(), any());
+    }
+
     public void testDeleteADTransportAction_GetResponseException() {
         when(clusterService.state()).thenReturn(createClusterState());
         future = mock(PlainActionFuture.class);
@@ -430,6 +448,8 @@ public class DeleteAnomalyDetectorTests extends AbstractTimeSeriesTest {
         boolean getResponseFailure
     ) {
         configExists = !nullAnomalyDetectorResponse;
+        mockGetLatestTaskDone();
+        when(clusterService.state()).thenReturn(createClusterState());
 
         doAnswer(invocation -> {
             Object[] args = invocation.getArguments();
@@ -461,6 +481,11 @@ public class DeleteAnomalyDetectorTests extends AbstractTimeSeriesTest {
             ActionListener<GetResponse> listener = (ActionListener<GetResponse>) args[1];
             if (getResponseFailure) {
                 listener.onFailure(new RuntimeException("Fail to get anomaly detector job"));
+                return null;
+            }
+            if (nullAnomalyDetectorResponse) {
+                // No config and no job: the delete removes whatever is left
+                listener.onResponse(createJobGetResponse("1234", false, false, false));
                 return null;
             }
             getResponse = new GetResponse(
@@ -503,7 +528,13 @@ public class DeleteAnomalyDetectorTests extends AbstractTimeSeriesTest {
 
     private void mockMissingConfigAndDeleteTasks() {
         configExists = false;
+        mockGetLatestTaskDone();
         mockDeleteTasks();
+        when(clusterService.state()).thenReturn(createClusterState());
+        doAnswer(invocation -> {
+            ((ActionListener<GetResponse>) invocation.getArguments()[1]).onResponse(createJobGetResponse("1234", false, false, false));
+            return null;
+        }).when(client).get(any(), any());
     }
 
     private void mockGetLatestTaskDone() {
