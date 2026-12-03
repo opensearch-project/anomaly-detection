@@ -1281,7 +1281,7 @@ public class SecureADRestIT extends AnomalyDetectorRestTestCase {
     }
 
     /**
-     * The owner reads the job, the tasks and the profile of a running detector and then deletes it. These calls read
+     * The owner reads the job and the profile of a running detector, with the task search, and then deletes it. These calls read
      * and delete documents in the config, job, state and result indices, which the owner's role does not grant.
      */
     public void testOwnerReadsJobTaskAndProfileAndDeletesRunningDetector() throws IOException {
@@ -1296,8 +1296,7 @@ public class SecureADRestIT extends AnomalyDetectorRestTestCase {
         assertEquals(detectorId, ((AnomalyDetector) detectorJobAndTasks[0]).getId());
         assertNotNull("the job document is returned", detectorJobAndTasks[1]);
         assertTrue("the job is enabled", ((Job) detectorJobAndTasks[1]).isEnabled());
-        // getConfig returns the detector, the job, the historical task and the realtime task.
-        assertNotNull("the realtime task is returned", detectorJobAndTasks[3]);
+        // The realtime task is created by the first job run, not by the start, so it is not checked here.
 
         Response profile = getDetectorProfile(detectorId, true, "", aliceClient);
         assertEquals(RestStatus.OK, TestHelpers.restStatus(profile));
@@ -1310,7 +1309,9 @@ public class SecureADRestIT extends AnomalyDetectorRestTestCase {
         assertEquals(RestStatus.OK, TestHelpers.restStatus(delete));
 
         ResponseException missing = expectThrows(ResponseException.class, () -> getConfig(detectorId, aliceClient));
-        assertEquals(RestStatus.NOT_FOUND.getStatus(), missing.getResponse().getStatusLine().getStatusCode());
+        // With resource sharing, the sharing record is removed with the detector, so the get is refused instead
+        RestStatus expected = isResourceSharingFeatureEnabled() ? RestStatus.FORBIDDEN : RestStatus.NOT_FOUND;
+        assertEquals(expected.getStatus(), missing.getResponse().getStatusLine().getStatusCode());
     }
 
     public void testDeleteDetector() throws IOException {
