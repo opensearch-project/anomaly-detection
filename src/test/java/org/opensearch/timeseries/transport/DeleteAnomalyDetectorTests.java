@@ -231,8 +231,8 @@ public class DeleteAnomalyDetectorTests extends AbstractTimeSeriesTest {
         verify(future).onFailure(any(RuntimeException.class));
     }
 
-    public void testDeleteADTransportAction_JobRunningWhenTheConfigIsNotVisibleYet() {
-        // A config written without a refresh can be missing from the get while its job already runs.
+    public void testDeleteADTransportAction_JobRunningWhenTheConfigIsMissing() {
+        // A job can remain after its config is gone, for example after an earlier delete that stopped part way.
         when(clusterService.state()).thenReturn(createClusterState());
         future = mock(PlainActionFuture.class);
         DeleteConfigRequest request = new DeleteConfigRequest("1234", ADIndex.CONFIG.getIndexName());

@@ -188,4 +188,49 @@ public class SecurityClientUtilTests extends OpenSearchTestCase {
             other.shutdownNow();
         }
     }
+
+    public void testAFailureAfterAListenerThatThrowsIsLogged() throws Exception {
+        AnomalyDetector detector = ownedDetector();
+        SecurityClientUtil clientUtil = clientUtil(detector, listener -> listener.onResponse(Optional.of(detector)));
+        java.util.concurrent.atomic.AtomicInteger failures = new java.util.concurrent.atomic.AtomicInteger();
+
+        try (
+            org.opensearch.test.MockLogAppender appender = org.opensearch.test.MockLogAppender
+                .createForLoggers(org.apache.logging.log4j.LogManager.getLogger(SecurityClientUtil.class))
+        ) {
+            appender
+                .addExpectation(
+                    new org.opensearch.test.MockLogAppender.SeenEventExpectation(
+                        "dropped failure",
+                        SecurityClientUtil.class.getCanonicalName(),
+                        org.apache.logging.log4j.Level.WARN,
+                        "Ignoring a failure after the listener was already called for config " + detector.getId()
+                    )
+                );
+
+            clientUtil
+                .<SearchRequest, SearchResponse>asyncRequestWithInjectedSecurity(
+                    new SearchRequest("source"),
+                    (request, listener) -> listener.onResponse(mock(SearchResponse.class)),
+                    detector.getId(),
+                    client,
+                    AnalysisType.AD,
+                    new ActionListener<>() {
+                        @Override
+                        public void onResponse(SearchResponse response) {
+                            throw new IllegalStateException("the caller's listener failed");
+                        }
+
+                        @Override
+                        public void onFailure(Exception e) {
+                            failures.incrementAndGet();
+                        }
+                    }
+                );
+
+            assertEquals("the listener is not called again", 0, failures.get());
+            appender.assertAllExpectationsMatched();
+        }
+        assertNull(threadContext.getTransient(ConfigConstants.OPENSEARCH_SECURITY_INJECTED_ROLES));
+    }
 }

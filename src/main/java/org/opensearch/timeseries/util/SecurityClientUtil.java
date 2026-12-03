@@ -11,8 +11,11 @@
 
 package org.opensearch.timeseries.util;
 
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.ActionType;
 import org.opensearch.action.support.ContextPreservingActionListener;
@@ -27,6 +30,8 @@ import org.opensearch.timeseries.NodeStateManager;
 import org.opensearch.transport.client.Client;
 
 public class SecurityClientUtil {
+    private static final Logger LOG = LogManager.getLogger(SecurityClientUtil.class);
+
     private static final String INJECTION_ID = "direct";
     private NodeStateManager nodeStateManager;
     private Settings settings;
@@ -97,7 +102,7 @@ public class SecurityClientUtil {
             )
         ) {
             // Every outcome closes the injection first and reaches the listener once, including a consumer that throws
-            ActionListener<Response> closing = ActionListener.notifyOnce(ActionListener.runBefore(listener, injectSecurity::close));
+            ActionListener<Response> closing = once(ActionListener.runBefore(listener, injectSecurity::close), configId);
             injectSecurity.injectUserRolesFromConfig(new ActionListener<>() {
                 @Override
                 public void onResponse(Void ignored) {
@@ -114,6 +119,31 @@ public class SecurityClientUtil {
                 }
             });
         }
+    }
+
+    /**
+     * Wraps a listener so that only its first call goes through. A failure that arrives after the first call, for example
+     * because the listener threw in onResponse, is logged instead of dropped silently.
+     */
+    private static <Response> ActionListener<Response> once(ActionListener<Response> delegate, String configId) {
+        AtomicBoolean called = new AtomicBoolean();
+        return new ActionListener<>() {
+            @Override
+            public void onResponse(Response response) {
+                if (called.compareAndSet(false, true)) {
+                    delegate.onResponse(response);
+                }
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                if (called.compareAndSet(false, true)) {
+                    delegate.onFailure(e);
+                } else {
+                    LOG.warn("Ignoring a failure after the listener was already called for config {}", configId, e);
+                }
+            }
+        };
     }
 
     /**

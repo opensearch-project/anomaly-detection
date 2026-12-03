@@ -140,7 +140,8 @@ public abstract class BaseDeleteConfigTransportAction<TaskCacheManagerType exten
     private void deleteConfigIfNotRunning(String configId, ActionListener<DeleteResponse> listener) {
         pluginClient.get(new GetRequest(configIndexName, configId), ActionListener.wrap(configResponse -> {
             if (!configResponse.isExists()) {
-                // A config written without a refresh may not be visible yet, so the running checks below still apply
+                // Job and task documents can remain after the config is gone, for example after an earlier partial delete,
+                // so the running checks below still apply
                 LOG.info("Can't find config {}", configId);
             }
 
