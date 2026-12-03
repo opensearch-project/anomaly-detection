@@ -19,3 +19,7 @@ index_permissions:
       - "indices:data/write/index*"
       - "indices:data/read*"
       - "indices:admin/create"
+      # Deleting a config deletes its results by query; opensearch-forecast-result* cannot be a registered
+      # system index because its name does not start with a dot, so the delete and its bulk items need a grant.
+      - "indices:data/write/delete*"
+      - "indices:data/write/bulk*"

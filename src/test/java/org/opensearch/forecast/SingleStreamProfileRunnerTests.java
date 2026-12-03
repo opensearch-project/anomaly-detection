@@ -132,6 +132,7 @@ public class SingleStreamProfileRunnerTests extends AbstractTimeSeriesTest {
         }).when(forecastTaskManager).getAndExecuteOnLatestConfigLevelTask(any(), any(), any(), any(), anyBoolean(), any());
         runner = new ForecastProfileRunner(
             client,
+            TestHelpers.delegatingPluginClient(client),
             clientUtil,
             xContentRegistry(),
             nodeFilter,

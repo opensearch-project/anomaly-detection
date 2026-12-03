@@ -15,6 +15,7 @@ import java.util.function.BiConsumer;
 
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.ActionType;
+import org.opensearch.action.support.ContextPreservingActionListener;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
@@ -34,6 +35,36 @@ public class SecurityClientUtil {
     public SecurityClientUtil(NodeStateManager nodeStateManager, Settings settings) {
         this.nodeStateManager = nodeStateManager;
         this.settings = settings;
+    }
+
+    /**
+     * Sends a request with the roles of the config's owner injected, from a thread that may carry the caller's user.
+     * <p>
+     * Roles are injected only when no user is on the thread, so this clears the caller's context for the dispatch and
+     * gives the listener the caller's context back.
+     *
+     * @param <Request> ActionRequest
+     * @param <Response> ActionResponse
+     * @param request request body
+     * @param consumer request method, such as client::search
+     * @param configId the config whose owner's roles are injected
+     * @param client OpenSearch client
+     * @param context analysis type of the config
+     * @param listener receives the response in the caller's context
+     */
+    public <Request extends ActionRequest, Response extends ActionResponse> void asyncRequestAsConfigOwner(
+        Request request,
+        BiConsumer<Request, ActionListener<Response>> consumer,
+        String configId,
+        Client client,
+        AnalysisType context,
+        ActionListener<Response> listener
+    ) {
+        ThreadContext threadContext = client.threadPool().getThreadContext();
+        ActionListener<Response> inCallerContext = ContextPreservingActionListener.wrapPreservingContext(listener, threadContext);
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            asyncRequestWithInjectedSecurity(request, consumer, configId, client, context, inCallerContext);
+        }
     }
 
     /**

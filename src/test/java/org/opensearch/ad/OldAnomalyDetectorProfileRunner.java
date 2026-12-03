@@ -42,6 +42,7 @@ import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.core.xcontent.XContentParser;
 import org.opensearch.timeseries.AnalysisType;
 import org.opensearch.timeseries.ProfileRunner;
+import org.opensearch.timeseries.TestHelpers;
 import org.opensearch.timeseries.common.exception.NotSerializedExceptionName;
 import org.opensearch.timeseries.common.exception.ResourceNotFoundException;
 import org.opensearch.timeseries.constant.CommonMessages;
@@ -80,6 +81,7 @@ public class OldAnomalyDetectorProfileRunner extends
     ) {
         super(
             client,
+            TestHelpers.delegatingPluginClient(client),
             clientUtil,
             xContentRegistry,
             nodeFilter,

@@ -18,6 +18,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -53,6 +54,7 @@ import org.opensearch.index.get.GetResult;
 import org.opensearch.telemetry.tracing.noop.NoopTracer;
 import org.opensearch.timeseries.AbstractTimeSeriesTest;
 import org.opensearch.timeseries.NodeStateManager;
+import org.opensearch.timeseries.TestHelpers;
 import org.opensearch.timeseries.constant.CommonMessages;
 import org.opensearch.timeseries.constant.CommonName;
 import org.opensearch.timeseries.model.Entity;
@@ -132,6 +134,7 @@ public class GetAnomalyDetectorTests extends AbstractTimeSeriesTest {
             actionFilters,
             clusterService,
             client,
+            TestHelpers.delegatingPluginClient(client),
             clientUtil,
             Settings.EMPTY,
             xContentRegistry(),
@@ -215,6 +218,50 @@ public class GetAnomalyDetectorTests extends AbstractTimeSeriesTest {
         action.getExecute(request, future);
 
         verify(client).multiGet(any(), any());
+    }
+
+    /** The config and job read go through the plugin client, so the caller's client sends no request. */
+    @SuppressWarnings("unchecked")
+    public void testGetWithReturnJobReadsThroughThePluginClient() {
+        Client callerClient = mock(Client.class);
+        when(callerClient.threadPool()).thenReturn(threadPool);
+        Client systemClient = mock(Client.class);
+        when(systemClient.threadPool()).thenReturn(threadPool);
+        doAnswer(invocation -> {
+            ActionListener<MultiGetResponse> listener = (ActionListener<MultiGetResponse>) invocation.getArguments()[1];
+            listener.onResponse(createMultiGetResponse());
+            return null;
+        }).when(systemClient).multiGet(any(), any());
+        ClusterService clusterService = mock(ClusterService.class);
+        when(clusterService.getClusterSettings())
+            .thenReturn(
+                new ClusterSettings(
+                    Settings.EMPTY,
+                    Collections.unmodifiableSet(new HashSet<>(Arrays.asList(AnomalyDetectorSettings.AD_FILTER_BY_BACKEND_ROLES)))
+                )
+            );
+        GetAnomalyDetectorTransportAction routedAction = new GetAnomalyDetectorTransportAction(
+            transportService,
+            nodeFilter,
+            actionFilters,
+            clusterService,
+            callerClient,
+            TestHelpers.delegatingPluginClient(systemClient),
+            clientUtil,
+            Settings.EMPTY,
+            xContentRegistry(),
+            adTaskManager,
+            mock(ADTaskProfileRunner.class)
+        );
+
+        rawPath = "_opendistro/_anomaly_detection/detectors/T4c3dXUBj-2IZN7itix_";
+        request = new GetConfigRequest(detectorId, ADIndex.CONFIG.getIndexName(), 0L, true, false, typeStr, rawPath, false, entity);
+        future = new PlainActionFuture<>();
+        routedAction.doExecute(null, request, future);
+
+        verify(systemClient).multiGet(any(), any());
+        verify(callerClient, never()).multiGet(any(), any());
+        verify(callerClient, never()).get(any(), any());
     }
 
     private MultiGetResponse createMultiGetResponse() {

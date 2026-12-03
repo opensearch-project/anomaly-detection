@@ -76,6 +76,7 @@ public class GetForecasterTransportActionTests extends AbstractTimeSeriesTest {
                 clusterService,
                 null,
                 null,
+                null,
                 Settings.EMPTY,
                 null,
                 taskManager,

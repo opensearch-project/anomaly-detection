@@ -40,6 +40,7 @@ import org.opensearch.timeseries.model.Job;
 import org.opensearch.timeseries.settings.TimeSeriesSettings;
 import org.opensearch.timeseries.transport.BaseGetConfigTransportAction;
 import org.opensearch.timeseries.util.DiscoveryNodeFilterer;
+import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.timeseries.util.SecurityClientUtil;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
@@ -56,6 +57,7 @@ public class GetAnomalyDetectorTransportAction extends
         ActionFilters actionFilters,
         ClusterService clusterService,
         Client client,
+        PluginClient pluginClient,
         SecurityClientUtil clientUtil,
         Settings settings,
         NamedXContentRegistry xContentRegistry,
@@ -68,6 +70,7 @@ public class GetAnomalyDetectorTransportAction extends
             actionFilters,
             clusterService,
             client,
+            pluginClient,
             clientUtil,
             settings,
             xContentRegistry,
@@ -132,16 +135,18 @@ public class GetAnomalyDetectorTransportAction extends
     @Override
     protected ADEntityProfileRunner createEntityProfileRunner(
         Client client,
+        PluginClient pluginClient,
         SecurityClientUtil clientUtil,
         NamedXContentRegistry xContentRegistry,
         long requiredSamples
     ) {
-        return new ADEntityProfileRunner(client, clientUtil, xContentRegistry, TimeSeriesSettings.NUM_MIN_SAMPLES);
+        return new ADEntityProfileRunner(client, pluginClient, clientUtil, xContentRegistry, TimeSeriesSettings.NUM_MIN_SAMPLES);
     }
 
     @Override
     protected AnomalyDetectorProfileRunner createProfileRunner(
         Client client,
+        PluginClient pluginClient,
         SecurityClientUtil clientUtil,
         NamedXContentRegistry xContentRegistry,
         DiscoveryNodeFilterer nodeFilter,
@@ -152,6 +157,7 @@ public class GetAnomalyDetectorTransportAction extends
     ) {
         return new AnomalyDetectorProfileRunner(
             client,
+            pluginClient,
             clientUtil,
             xContentRegistry,
             nodeFilter,

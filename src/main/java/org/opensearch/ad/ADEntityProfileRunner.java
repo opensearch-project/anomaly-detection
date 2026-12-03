@@ -19,6 +19,7 @@ import org.opensearch.ad.transport.ADEntityProfileAction;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.timeseries.AnalysisType;
 import org.opensearch.timeseries.EntityProfileRunner;
+import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.timeseries.util.SecurityClientUtil;
 import org.opensearch.transport.client.Client;
 
@@ -26,12 +27,14 @@ public class ADEntityProfileRunner extends EntityProfileRunner<ADEntityProfileAc
 
     public ADEntityProfileRunner(
         Client client,
+        PluginClient pluginClient,
         SecurityClientUtil clientUtil,
         NamedXContentRegistry xContentRegistry,
         long requiredSamples
     ) {
         super(
             client,
+            pluginClient,
             clientUtil,
             xContentRegistry,
             requiredSamples,

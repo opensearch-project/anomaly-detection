@@ -30,16 +30,18 @@ import java.util.function.Consumer;
 
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
+import org.mockito.AdditionalAnswers;
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.Version;
 import org.opensearch.action.DocWriteResponse;
 import org.opensearch.action.delete.DeleteResponse;
+import org.opensearch.action.get.GetRequest;
 import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.PlainActionFuture;
+import org.opensearch.ad.constant.ADCommonName;
 import org.opensearch.ad.indices.ADIndex;
 import org.opensearch.ad.model.ADTask;
-import org.opensearch.ad.model.AnomalyDetector;
 import org.opensearch.ad.settings.AnomalyDetectorSettings;
 import org.opensearch.ad.task.ADTaskManager;
 import org.opensearch.ad.transport.DeleteAnomalyDetectorTransportAction;
@@ -61,12 +63,12 @@ import org.opensearch.telemetry.tracing.noop.NoopTracer;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.timeseries.AbstractTimeSeriesTest;
 import org.opensearch.timeseries.AnalysisType;
-import org.opensearch.timeseries.NodeStateManager;
 import org.opensearch.timeseries.TestHelpers;
 import org.opensearch.timeseries.constant.CommonName;
 import org.opensearch.timeseries.function.ExecutorFunction;
 import org.opensearch.timeseries.model.IntervalTimeConfiguration;
 import org.opensearch.timeseries.model.Job;
+import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.transport.Transport;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
@@ -82,7 +84,9 @@ public class DeleteAnomalyDetectorTests extends AbstractTimeSeriesTest {
     private GetResponse getResponse;
     ClusterService clusterService;
     private Job jobParameter;
-    private NodeStateManager nodeStatemanager;
+    private PluginClient pluginClient;
+    /** Whether the config document the delete reads first exists. */
+    private boolean configExists = true;
 
     @BeforeClass
     public static void setUpBeforeClass() {
@@ -119,7 +123,35 @@ public class DeleteAnomalyDetectorTests extends AbstractTimeSeriesTest {
 
         actionFilters = mock(ActionFilters.class);
         adTaskManager = mock(ADTaskManager.class);
-        nodeStatemanager = mock(NodeStateManager.class);
+        // Config reads answer from configExists; every other call reaches the client mock, so its stubs and
+        // verifications keep covering the job read and the document deletes.
+        Client configAware = mock(Client.class, AdditionalAnswers.delegatesTo(client));
+        doAnswer(invocation -> {
+            GetRequest request = invocation.getArgument(0);
+            ActionListener<GetResponse> listener = invocation.getArgument(1);
+            if (ADCommonName.CONFIG_INDEX.equals(request.index())) {
+                listener
+                    .onResponse(
+                        new GetResponse(
+                            new GetResult(
+                                ADCommonName.CONFIG_INDEX,
+                                request.id(),
+                                UNASSIGNED_SEQ_NO,
+                                0,
+                                configExists ? 1 : -1,
+                                configExists,
+                                configExists ? new BytesArray("{}") : null,
+                                Collections.emptyMap(),
+                                Collections.emptyMap()
+                            )
+                        )
+                    );
+            } else {
+                client.get(request, listener);
+            }
+            return null;
+        }).when(configAware).get(any(GetRequest.class), any());
+        pluginClient = TestHelpers.delegatingPluginClient(configAware);
         action = new DeleteAnomalyDetectorTransportAction(
             transportService,
             actionFilters,
@@ -127,7 +159,7 @@ public class DeleteAnomalyDetectorTests extends AbstractTimeSeriesTest {
             clusterService,
             Settings.EMPTY,
             xContentRegistry(),
-            nodeStatemanager,
+            pluginClient,
             adTaskManager
         );
 
@@ -298,6 +330,43 @@ public class DeleteAnomalyDetectorTests extends AbstractTimeSeriesTest {
         verify(future, never()).onFailure(any());
     }
 
+    /** Every read and delete goes through the plugin client, so the caller's client sends no request. */
+    @SuppressWarnings("unchecked")
+    public void testDeleteReadsAndDeletesThroughThePluginClient() throws IOException {
+        Client callerClient = mock(Client.class);
+        when(callerClient.threadPool()).thenReturn(threadPool);
+        DeleteAnomalyDetectorTransportAction routedAction = new DeleteAnomalyDetectorTransportAction(
+            transportService,
+            actionFilters,
+            callerClient,
+            clusterService,
+            Settings.EMPTY,
+            xContentRegistry(),
+            pluginClient,
+            adTaskManager
+        );
+        mockExistingConfig();
+        mockGetLatestTaskDone();
+        mockDeleteTasks();
+        when(clusterService.state()).thenReturn(createClusterState());
+        doAnswer(invocation -> {
+            ActionListener<GetResponse> listener = (ActionListener<GetResponse>) invocation.getArguments()[1];
+            listener.onResponse(createJobGetResponse("1234", true, false, false));
+            return null;
+        }).when(client).get(any(), any());
+        mockDeleteSequence(DocWriteResponse.Result.DELETED, DocWriteResponse.Result.DELETED, DocWriteResponse.Result.DELETED);
+
+        future = mock(PlainActionFuture.class);
+        routedAction.doExecute(mock(Task.class), new DeleteConfigRequest("1234", ADIndex.CONFIG.getIndexName()), future);
+
+        verify(future).onResponse(any());
+        verify(client).get(any(), any());
+        verify(client, times(3)).delete(any(), any());
+        verify(callerClient, never()).get(any(), any());
+        verify(callerClient, never()).delete(any(), any());
+        verify(callerClient, never()).execute(any(), any(), any());
+    }
+
     public void testDeleteADTransportAction_JobParseIOExceptionShouldDelete() throws IOException {
         mockExistingConfig();
         mockGetLatestTaskDone();
@@ -360,17 +429,7 @@ public class DeleteAnomalyDetectorTests extends AbstractTimeSeriesTest {
         boolean deleteResponseException,
         boolean getResponseFailure
     ) {
-        doAnswer(invocation -> {
-            Object[] args = invocation.getArguments();
-            Consumer<Optional<AnomalyDetector>> consumer = (Consumer<Optional<AnomalyDetector>>) args[2];
-            if (nullAnomalyDetectorResponse) {
-                consumer.accept(Optional.empty());
-            } else {
-                AnomalyDetector ad = mock(AnomalyDetector.class);
-                consumer.accept(Optional.of(ad));
-            }
-            return null;
-        }).when(nodeStatemanager).getConfig(any(), any(), any(), any());
+        configExists = !nullAnomalyDetectorResponse;
 
         doAnswer(invocation -> {
             Object[] args = invocation.getArguments();
@@ -439,19 +498,11 @@ public class DeleteAnomalyDetectorTests extends AbstractTimeSeriesTest {
     }
 
     private void mockExistingConfig() {
-        doAnswer(invocation -> {
-            Consumer<Optional<AnomalyDetector>> consumer = (Consumer<Optional<AnomalyDetector>>) invocation.getArguments()[2];
-            consumer.accept(Optional.of(mock(AnomalyDetector.class)));
-            return null;
-        }).when(nodeStatemanager).getConfig(any(), any(), any(), any());
+        configExists = true;
     }
 
     private void mockMissingConfigAndDeleteTasks() {
-        doAnswer(invocation -> {
-            Consumer<Optional<AnomalyDetector>> consumer = (Consumer<Optional<AnomalyDetector>>) invocation.getArguments()[2];
-            consumer.accept(Optional.empty());
-            return null;
-        }).when(nodeStatemanager).getConfig(any(), any(), any(), any());
+        configExists = false;
         mockDeleteTasks();
     }
 

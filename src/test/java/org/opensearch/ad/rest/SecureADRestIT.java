@@ -49,8 +49,10 @@ import org.opensearch.common.xcontent.json.JsonXContent;
 import org.opensearch.commons.authuser.User;
 import org.opensearch.commons.rest.SecureRestClientBuilder;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.core.xcontent.ToXContentObject;
 import org.opensearch.timeseries.TestHelpers;
 import org.opensearch.timeseries.model.DateRange;
+import org.opensearch.timeseries.model.Job;
 import org.opensearch.timeseries.settings.TimeSeriesSettings;
 import org.opensearch.timeseries.util.RestHandlerUtils;
 
@@ -1276,6 +1278,39 @@ public class SecureADRestIT extends AnomalyDetectorRestTestCase {
             validateResponse = validateAnomalyDetector(detector, dogClient);
             Assert.assertNotNull("User dog validated detector successfully", validateResponse);
         }
+    }
+
+    /**
+     * The owner reads the job, the tasks and the profile of a running detector and then deletes it. These calls read
+     * and delete documents in the config, job, state and result indices, which the owner's role does not grant.
+     */
+    public void testOwnerReadsJobTaskAndProfileAndDeletesRunningDetector() throws IOException {
+        AnomalyDetector aliceDetector = createRandomAnomalyDetector(false, false, aliceClient);
+        String detectorId = aliceDetector.getId();
+
+        Response start = startAnomalyDetector(detectorId, null, aliceClient);
+        assertEquals(RestStatus.OK, TestHelpers.restStatus(start));
+
+        BasicHeader header = new BasicHeader(HttpHeaders.CONTENT_TYPE, "application/json");
+        ToXContentObject[] detectorJobAndTasks = getConfig(detectorId, header, true, true, aliceClient);
+        assertEquals(detectorId, ((AnomalyDetector) detectorJobAndTasks[0]).getId());
+        assertNotNull("the job document is returned", detectorJobAndTasks[1]);
+        assertTrue("the job is enabled", ((Job) detectorJobAndTasks[1]).isEnabled());
+        // getConfig returns the detector, the job, the historical task and the realtime task.
+        assertNotNull("the realtime task is returned", detectorJobAndTasks[3]);
+
+        Response profile = getDetectorProfile(detectorId, true, "", aliceClient);
+        assertEquals(RestStatus.OK, TestHelpers.restStatus(profile));
+        assertNotNull("the profile has a state", entityAsMap(profile).get("state"));
+
+        Response stop = stopAnomalyDetector(detectorId, aliceClient, true);
+        assertEquals(RestStatus.OK, TestHelpers.restStatus(stop));
+
+        Response delete = deleteAnomalyDetector(detectorId, aliceClient);
+        assertEquals(RestStatus.OK, TestHelpers.restStatus(delete));
+
+        ResponseException missing = expectThrows(ResponseException.class, () -> getConfig(detectorId, aliceClient));
+        assertEquals(RestStatus.NOT_FOUND.getStatus(), missing.getResponse().getStatusLine().getStatusCode());
     }
 
     public void testDeleteDetector() throws IOException {

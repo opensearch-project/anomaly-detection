@@ -803,6 +803,7 @@ public class TimeSeriesAnalyticsPlugin extends Plugin
             settings,
             clusterService,
             client,
+            pluginClient,
             xContentRegistry,
             anomalyDetectionIndices,
             nodeFilter,
@@ -1204,6 +1205,7 @@ public class TimeSeriesAnalyticsPlugin extends Plugin
         forecastTaskManager = new ForecastTaskManager(
             forecastTaskCacheManager,
             client,
+            pluginClient,
             xContentRegistry,
             forecastIndices,
             clusterService,
@@ -1419,7 +1421,8 @@ public class TimeSeriesAnalyticsPlugin extends Plugin
                 adResultResponseRecorder,
                 adIndexJobActionHandler,
                 adSaveResultStrategy,
-                new ADTaskProfileRunner(hashRing, client),
+                // The get config action runs the task profile as the plugin subject.
+                new ADTaskProfileRunner(hashRing, pluginClient),
                 adInferencer,
                 // forecast components
                 forecastIndices,
