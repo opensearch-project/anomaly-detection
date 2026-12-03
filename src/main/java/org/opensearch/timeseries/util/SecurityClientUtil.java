@@ -96,14 +96,23 @@ public class SecurityClientUtil {
                 context
             )
         ) {
-            injectSecurity
-                .injectUserRolesFromConfig(
-                    ActionListener
-                        .wrap(
-                            success -> consumer.accept(request, ActionListener.runBefore(listener, () -> injectSecurity.close())),
-                            listener::onFailure
-                        )
-                );
+            // Every outcome closes the injection first and reaches the listener once, including a consumer that throws
+            ActionListener<Response> closing = ActionListener.notifyOnce(ActionListener.runBefore(listener, injectSecurity::close));
+            injectSecurity.injectUserRolesFromConfig(new ActionListener<>() {
+                @Override
+                public void onResponse(Void ignored) {
+                    try {
+                        consumer.accept(request, closing);
+                    } catch (Exception e) {
+                        closing.onFailure(e);
+                    }
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    closing.onFailure(e);
+                }
+            });
         }
     }
 

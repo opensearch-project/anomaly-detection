@@ -89,4 +89,103 @@ public class SecurityClientUtilTests extends OpenSearchTestCase {
         );
         assertNull(threadContext.getTransient(ConfigConstants.OPENSEARCH_SECURITY_INJECTED_ROLES));
     }
+
+    private ThreadContext threadContext;
+    private Client client;
+
+    private SecurityClientUtil clientUtil(
+        AnomalyDetector detector,
+        java.util.function.Consumer<ActionListener<Optional<AnomalyDetector>>> answer
+    ) {
+        threadContext = new ThreadContext(Settings.EMPTY);
+        client = mock(Client.class);
+        ThreadPool threadPool = mock(ThreadPool.class);
+        when(client.threadPool()).thenReturn(threadPool);
+        when(threadPool.getThreadContext()).thenReturn(threadContext);
+        NodeStateManager nodeStateManager = mock(NodeStateManager.class);
+        doAnswer(invocation -> {
+            answer.accept(invocation.getArgument(3));
+            return null;
+        }).when(nodeStateManager).getConfig(eq(detector.getId()), eq(AnalysisType.AD), anyBoolean(), any());
+        return new SecurityClientUtil(nodeStateManager, Settings.EMPTY);
+    }
+
+    private static AnomalyDetector ownedDetector() throws Exception {
+        return TestHelpers.AnomalyDetectorBuilder
+            .newInstance(1)
+            .setUser(new User("owner", List.of(), List.of(OWNER_ROLE), List.of()))
+            .build();
+    }
+
+    public void testAFailedConfigReadReachesTheListenerOnce() throws Exception {
+        AnomalyDetector detector = ownedDetector();
+        SecurityClientUtil clientUtil = clientUtil(
+            detector,
+            listener -> listener.onFailure(new IllegalStateException("config read failed"))
+        );
+        java.util.concurrent.atomic.AtomicInteger failures = new java.util.concurrent.atomic.AtomicInteger();
+
+        clientUtil
+            .<SearchRequest, SearchResponse>asyncRequestWithInjectedSecurity(
+                new SearchRequest("source"),
+                (request, listener) -> fail("nothing is sent when the config cannot be read"),
+                detector.getId(),
+                client,
+                AnalysisType.AD,
+                ActionListener.wrap(r -> fail("no response"), e -> failures.incrementAndGet())
+            );
+
+        assertEquals(1, failures.get());
+        assertNull(threadContext.getTransient(ConfigConstants.OPENSEARCH_SECURITY_INJECTED_ROLES));
+    }
+
+    public void testAConsumerThatThrowsClosesTheInjectionAndFailsOnce() throws Exception {
+        AnomalyDetector detector = ownedDetector();
+        SecurityClientUtil clientUtil = clientUtil(detector, listener -> listener.onResponse(Optional.of(detector)));
+        java.util.concurrent.atomic.AtomicInteger failures = new java.util.concurrent.atomic.AtomicInteger();
+        AtomicReference<String> rolesInListener = new AtomicReference<>("unset");
+
+        clientUtil.<SearchRequest, SearchResponse>asyncRequestWithInjectedSecurity(new SearchRequest("source"), (request, listener) -> {
+            throw new IllegalStateException("dispatch failed");
+        }, detector.getId(), client, AnalysisType.AD, ActionListener.wrap(r -> fail("no response"), e -> {
+            failures.incrementAndGet();
+            rolesInListener.set(threadContext.getTransient(ConfigConstants.OPENSEARCH_SECURITY_INJECTED_ROLES));
+        }));
+
+        assertEquals("the listener fails once", 1, failures.get());
+        assertNull("the injection is closed before the listener runs", rolesInListener.get());
+        assertNull(threadContext.getTransient(ConfigConstants.OPENSEARCH_SECURITY_INJECTED_ROLES));
+    }
+
+    public void testAConfigReadAnsweredOnAnotherThreadStillDispatchesOnce() throws Exception {
+        AnomalyDetector detector = ownedDetector();
+        java.util.concurrent.ExecutorService other = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            SecurityClientUtil clientUtil = clientUtil(
+                detector,
+                listener -> other.execute(() -> listener.onResponse(Optional.of(detector)))
+            );
+            java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicInteger responses = new java.util.concurrent.atomic.AtomicInteger();
+            AtomicReference<String> rolesAtDispatch = new AtomicReference<>();
+
+            clientUtil.<SearchRequest, SearchResponse>asyncRequestWithInjectedSecurity(new SearchRequest("source"), (request, listener) -> {
+                rolesAtDispatch.set(threadContext.getTransient(ConfigConstants.OPENSEARCH_SECURITY_INJECTED_ROLES));
+                listener.onResponse(mock(SearchResponse.class));
+            }, detector.getId(), client, AnalysisType.AD, ActionListener.wrap(r -> {
+                responses.incrementAndGet();
+                done.countDown();
+            }, e -> fail("the request failed: " + e)));
+
+            assertTrue(done.await(10, java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals(1, responses.get());
+            assertNotNull("the owner's roles are injected on the thread that dispatches", rolesAtDispatch.get());
+            assertNull(
+                "the calling thread has no injected roles",
+                threadContext.getTransient(ConfigConstants.OPENSEARCH_SECURITY_INJECTED_ROLES)
+            );
+        } finally {
+            other.shutdownNow();
+        }
+    }
 }
