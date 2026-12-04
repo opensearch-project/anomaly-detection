@@ -17,6 +17,7 @@ Inspired from [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - Prevent historical high-cardinality analyses from remaining stuck in `RUNNING` after task-slot scale-down and support nullable absolute-threshold rule operators during remote dispatch ([#1782](https://github.com/opensearch-project/anomaly-detection/pull/1782))
 - Align PPL transport requests with the SQL plugin's async query fields, which replaced the removed partial-result flag ([#1798](https://github.com/opensearch-project/anomaly-detection/pull/1798))
 ### Infrastructure
+- Add SPDX license header checker and missing headers ([#1771](https://github.com/opensearch-project/anomaly-detection/pull/1771))
 - Add a cross-cluster caller index access integration test ([#1812](https://github.com/opensearch-project/anomaly-detection/pull/1812))
 - Add a cross-cluster integration test task (`integTestCrossCluster`), base class and workflow, and fix `:run -PdualCluster=true` with security enabled
 - Cover historical PPL analysis and verify serialized feature results in integration tests ([#1775](https://github.com/opensearch-project/anomaly-detection/pull/1775))
