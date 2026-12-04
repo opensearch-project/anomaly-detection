@@ -130,6 +130,7 @@ import org.opensearch.timeseries.transport.StatsRequest;
 import org.opensearch.timeseries.util.DiscoveryNodeFilterer;
 import org.opensearch.timeseries.util.ExceptionUtil;
 import org.opensearch.timeseries.util.ParseUtils;
+import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.transport.TransportRequestOptions;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
@@ -169,6 +170,7 @@ public class ADTaskManager extends TaskManager<ADTaskCacheManager, ADTaskType, A
         Settings settings,
         ClusterService clusterService,
         Client client,
+        PluginClient pluginClient,
         NamedXContentRegistry xContentRegistry,
         ADIndexManagement detectionIndices,
         DiscoveryNodeFilterer nodeFilter,
@@ -182,6 +184,7 @@ public class ADTaskManager extends TaskManager<ADTaskCacheManager, ADTaskType, A
             adTaskCacheManager,
             clusterService,
             client,
+            pluginClient,
             DETECTION_STATE_INDEX,
             ADTaskType.REALTIME_TASK_TYPES,
             ADTaskType.HISTORICAL_DETECTOR_TASK_TYPES,

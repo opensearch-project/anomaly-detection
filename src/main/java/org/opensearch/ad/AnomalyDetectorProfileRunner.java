@@ -30,6 +30,7 @@ import org.opensearch.timeseries.AnalysisType;
 import org.opensearch.timeseries.ProfileRunner;
 import org.opensearch.timeseries.model.ProfileName;
 import org.opensearch.timeseries.util.DiscoveryNodeFilterer;
+import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.timeseries.util.SecurityClientUtil;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
@@ -49,6 +50,7 @@ public class AnomalyDetectorProfileRunner extends
 
     public AnomalyDetectorProfileRunner(
         Client client,
+        PluginClient pluginClient,
         SecurityClientUtil clientUtil,
         NamedXContentRegistry xContentRegistry,
         DiscoveryNodeFilterer nodeFilter,
@@ -59,6 +61,7 @@ public class AnomalyDetectorProfileRunner extends
     ) {
         super(
             client,
+            pluginClient,
             clientUtil,
             xContentRegistry,
             nodeFilter,

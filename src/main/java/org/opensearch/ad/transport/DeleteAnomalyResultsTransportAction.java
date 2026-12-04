@@ -13,6 +13,7 @@ package org.opensearch.ad.transport;
 
 import static org.opensearch.ad.constant.ADCommonMessages.FAIL_TO_DELETE_AD_RESULT;
 import static org.opensearch.ad.constant.ADCommonName.AD_RESOURCE_TYPE;
+import static org.opensearch.ad.indices.ADIndexManagement.ALL_AD_RESULTS_INDEX_PATTERN;
 import static org.opensearch.ad.settings.AnomalyDetectorSettings.AD_FILTER_BY_BACKEND_ROLES;
 import static org.opensearch.timeseries.util.RestHandlerUtils.wrapRestActionListener;
 
@@ -74,7 +75,14 @@ public class DeleteAnomalyResultsTransportAction extends HandledTransportAction<
         delete(request, listener);
     }
 
+    /**
+     * Deletes anomaly results by query, as the plugin, from the default anomaly result indices only.
+     * @param request delete by query request; its indices are replaced with the default anomaly result pattern
+     * @param listener receives the delete response or the failure
+     */
     public void delete(DeleteByQueryRequest request, ActionListener<BulkByScrollResponse> listener) {
+        // The plugin runs the delete, so a caller must not choose the indices it reaches
+        request.indices(ALL_AD_RESULTS_INDEX_PATTERN);
         User user = ParseUtils.getUserContext(client);
         try {
             validateRole(request, user, listener);

@@ -31,6 +31,7 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.search.SearchResponse;
+import org.opensearch.client.Request;
 import org.opensearch.client.Response;
 import org.opensearch.client.ResponseException;
 import org.opensearch.client.RestClient;
@@ -1952,6 +1953,72 @@ public class SecureForecastRestIT extends AbstractForecastSyntheticDataTest {
         responseMap = entityAsMap(response);
         String deleteId = (String) responseMap.get("_id");
         assertEquals(String.format(Locale.ROOT, "Expected: %s, got %s", devOpsForecasterId, deleteId), devOpsForecasterId, deleteId);
+    }
+
+    /**
+     * Deleting a forecaster deletes its results from the default forecast result indices, which are not system indices,
+     * as the plugin. The plugin's permissions file must grant that delete.
+     */
+    public void testDeletingAForecasterDeletesItsResults() throws Exception {
+        String resultIndex = "opensearch-forecast-results-delete-it";
+        String setting = "plugins.forecast.delete_forecast_result_when_delete_forecaster";
+        updateClusterSettings(setting, true);
+        try {
+            Response created = TestHelpers
+                .makeRequest(
+                    devOpsClient,
+                    "POST",
+                    CREATE_FORECASTER,
+                    ImmutableMap.of(),
+                    TestHelpers.toHttpEntity(formattedForecaster),
+                    null
+                );
+            String forecasterId = (String) entityAsMap(created).get("_id");
+            if (isResourceSharingFeatureEnabled()) {
+                waitForSharingVisibility("GET", String.format(Locale.ROOT, GET_FORECASTER, forecasterId), null, devOpsClient);
+            }
+
+            Request createIndex = new Request("PUT", "/" + resultIndex);
+            createIndex.setJsonEntity("{\"mappings\":{\"properties\":{\"forecaster_id\":{\"type\":\"keyword\"}}}}");
+            adminClient().performRequest(createIndex);
+            Request seed = new Request("POST", "/" + resultIndex + "/_bulk");
+            seed.addParameter("refresh", "true");
+            seed
+                .setJsonEntity(
+                    "{\"index\":{}}\n{\"forecaster_id\":\""
+                        + forecasterId
+                        + "\"}\n{\"index\":{}}\n{\"forecaster_id\":\""
+                        + forecasterId
+                        + "\"}\n{\"index\":{}}\n{\"forecaster_id\":\"another-forecaster\"}\n"
+                );
+            adminClient().performRequest(seed);
+
+            TestHelpers
+                .makeRequest(
+                    devOpsClient,
+                    "DELETE",
+                    String.format(Locale.ROOT, DELETE_FORECASTER, forecasterId),
+                    ImmutableMap.of(),
+                    (HttpEntity) null,
+                    null
+                );
+
+            // The results are deleted after the response, by query
+            assertBusy(() -> assertEquals(0, countResults(resultIndex, forecasterId)), 30, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals("results of other forecasters stay", 1, countResults(resultIndex, "another-forecaster"));
+        } finally {
+            updateClusterSettings(setting, null);
+            Request delete = new Request("DELETE", "/" + resultIndex);
+            delete.addParameter("ignore_unavailable", "true");
+            adminClient().performRequest(delete);
+        }
+    }
+
+    private long countResults(String index, String forecasterId) throws IOException {
+        Request count = new Request("GET", "/" + index + "/_count");
+        count.setJsonEntity("{\"query\":{\"term\":{\"forecaster_id\":\"" + forecasterId + "\"}}}");
+        adminClient().performRequest(new Request("POST", "/" + index + "/_refresh"));
+        return ((Number) entityAsMap(adminClient().performRequest(count)).get("count")).longValue();
     }
 
     private List<SearchHit> createStartWaitResult(RestClient client) throws IOException, InterruptedException {

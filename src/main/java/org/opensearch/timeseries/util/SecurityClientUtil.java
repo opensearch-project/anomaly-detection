@@ -11,10 +11,14 @@
 
 package org.opensearch.timeseries.util;
 
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.ActionType;
+import org.opensearch.action.support.ContextPreservingActionListener;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
@@ -26,6 +30,8 @@ import org.opensearch.timeseries.NodeStateManager;
 import org.opensearch.transport.client.Client;
 
 public class SecurityClientUtil {
+    private static final Logger LOG = LogManager.getLogger(SecurityClientUtil.class);
+
     private static final String INJECTION_ID = "direct";
     private NodeStateManager nodeStateManager;
     private Settings settings;
@@ -34,6 +40,36 @@ public class SecurityClientUtil {
     public SecurityClientUtil(NodeStateManager nodeStateManager, Settings settings) {
         this.nodeStateManager = nodeStateManager;
         this.settings = settings;
+    }
+
+    /**
+     * Sends a request with the roles of the config's owner injected, from a thread that may carry the caller's user.
+     * <p>
+     * Roles are injected only when no user is on the thread, so this clears the caller's context for the dispatch and
+     * gives the listener the caller's context back.
+     *
+     * @param <Request> ActionRequest
+     * @param <Response> ActionResponse
+     * @param request request body
+     * @param consumer request method, such as client::search
+     * @param configId the config whose owner's roles are injected
+     * @param client OpenSearch client
+     * @param context analysis type of the config
+     * @param listener receives the response in the caller's context
+     */
+    public <Request extends ActionRequest, Response extends ActionResponse> void asyncRequestAsConfigOwner(
+        Request request,
+        BiConsumer<Request, ActionListener<Response>> consumer,
+        String configId,
+        Client client,
+        AnalysisType context,
+        ActionListener<Response> listener
+    ) {
+        ThreadContext threadContext = client.threadPool().getThreadContext();
+        ActionListener<Response> inCallerContext = ContextPreservingActionListener.wrapPreservingContext(listener, threadContext);
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            asyncRequestWithInjectedSecurity(request, consumer, configId, client, context, inCallerContext);
+        }
     }
 
     /**
@@ -65,15 +101,49 @@ public class SecurityClientUtil {
                 context
             )
         ) {
-            injectSecurity
-                .injectUserRolesFromConfig(
-                    ActionListener
-                        .wrap(
-                            success -> consumer.accept(request, ActionListener.runBefore(listener, () -> injectSecurity.close())),
-                            listener::onFailure
-                        )
-                );
+            // Every outcome closes the injection first and reaches the listener once, including a consumer that throws
+            ActionListener<Response> closing = once(ActionListener.runBefore(listener, injectSecurity::close), configId);
+            injectSecurity.injectUserRolesFromConfig(new ActionListener<>() {
+                @Override
+                public void onResponse(Void ignored) {
+                    try {
+                        consumer.accept(request, closing);
+                    } catch (Exception e) {
+                        closing.onFailure(e);
+                    }
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    closing.onFailure(e);
+                }
+            });
         }
+    }
+
+    /**
+     * Wraps a listener so that only its first call goes through. A failure that arrives after the first call, for example
+     * because the listener threw in onResponse, is logged instead of dropped silently.
+     */
+    private static <Response> ActionListener<Response> once(ActionListener<Response> delegate, String configId) {
+        AtomicBoolean called = new AtomicBoolean();
+        return new ActionListener<>() {
+            @Override
+            public void onResponse(Response response) {
+                if (called.compareAndSet(false, true)) {
+                    delegate.onResponse(response);
+                }
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                if (called.compareAndSet(false, true)) {
+                    delegate.onFailure(e);
+                } else {
+                    LOG.warn("Ignoring a failure after the listener was already called for config {}", configId, e);
+                }
+            }
+        };
     }
 
     /**

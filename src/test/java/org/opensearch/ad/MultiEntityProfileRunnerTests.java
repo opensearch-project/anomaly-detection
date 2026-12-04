@@ -141,6 +141,7 @@ public class MultiEntityProfileRunnerTests extends AbstractTimeSeriesTest {
         }).when(adTaskManager).getAndExecuteOnLatestConfigLevelTask(any(), any(), any(), any(), anyBoolean(), any());
         runner = new AnomalyDetectorProfileRunner(
             client,
+            TestHelpers.delegatingPluginClient(client),
             clientUtil,
             xContentRegistry(),
             nodeFilter,

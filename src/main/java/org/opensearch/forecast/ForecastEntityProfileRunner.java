@@ -13,6 +13,7 @@ import org.opensearch.forecast.settings.ForecastNumericSetting;
 import org.opensearch.forecast.transport.ForecastEntityProfileAction;
 import org.opensearch.timeseries.AnalysisType;
 import org.opensearch.timeseries.EntityProfileRunner;
+import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.timeseries.util.SecurityClientUtil;
 import org.opensearch.transport.client.Client;
 
@@ -20,12 +21,14 @@ public class ForecastEntityProfileRunner extends EntityProfileRunner<ForecastEnt
 
     public ForecastEntityProfileRunner(
         Client client,
+        PluginClient pluginClient,
         SecurityClientUtil clientUtil,
         NamedXContentRegistry xContentRegistry,
         long requiredSamples
     ) {
         super(
             client,
+            pluginClient,
             clientUtil,
             xContentRegistry,
             requiredSamples,

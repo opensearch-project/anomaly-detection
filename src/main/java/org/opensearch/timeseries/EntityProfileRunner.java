@@ -55,6 +55,7 @@ import org.opensearch.timeseries.transport.EntityProfileRequest;
 import org.opensearch.timeseries.transport.EntityProfileResponse;
 import org.opensearch.timeseries.util.MultiResponsesDelegateActionListener;
 import org.opensearch.timeseries.util.ParseUtils;
+import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.timeseries.util.SecurityClientUtil;
 import org.opensearch.transport.client.Client;
 
@@ -65,6 +66,8 @@ public class EntityProfileRunner<EntityProfileActionType extends ActionType<Enti
     static final String EMPTY_ENTITY_ATTRIBUTES = "Empty entity attributes";
     static final String NO_ENTITY = "Cannot find entity";
     private Client client;
+    /** Reads the plugin's own indices and runs the entity profile action as the plugin subject. */
+    private PluginClient pluginClient;
     private SecurityClientUtil clientUtil;
     private NamedXContentRegistry xContentRegistry;
     private BiCheckedFunction<XContentParser, String, ? extends Config, IOException> configParser;
@@ -77,6 +80,7 @@ public class EntityProfileRunner<EntityProfileActionType extends ActionType<Enti
 
     public EntityProfileRunner(
         Client client,
+        PluginClient pluginClient,
         SecurityClientUtil clientUtil,
         NamedXContentRegistry xContentRegistry,
         long requiredSamples,
@@ -90,6 +94,7 @@ public class EntityProfileRunner<EntityProfileActionType extends ActionType<Enti
     ) {
         super(requiredSamples);
         this.client = client;
+        this.pluginClient = pluginClient;
         this.clientUtil = clientUtil;
         this.xContentRegistry = xContentRegistry;
         this.configParser = configParser;
@@ -121,7 +126,7 @@ public class EntityProfileRunner<EntityProfileActionType extends ActionType<Enti
         }
         GetRequest getDetectorRequest = new GetRequest(configIndexName, configId);
 
-        client.get(getDetectorRequest, ActionListener.wrap(getResponse -> {
+        pluginClient.get(getDetectorRequest, ActionListener.wrap(getResponse -> {
             if (getResponse != null && getResponse.isExists()) {
                 try (
                     XContentParser parser = XContentType.JSON
@@ -208,10 +213,9 @@ public class EntityProfileRunner<EntityProfileActionType extends ActionType<Enti
                 return;
             }
         }, e -> listener.onFailure(new IllegalArgumentException(NO_ENTITY)));
-        // using the original context in listener as user roles have no permissions for internal operations like fetching a
-        // checkpoint
+        // The source index search runs with the config owner's roles; the listener runs in the caller's context
         clientUtil
-            .<SearchRequest, SearchResponse>asyncRequestWithInjectedSecurity(
+            .<SearchRequest, SearchResponse>asyncRequestAsConfigOwner(
                 searchRequest,
                 client::search,
                 config.getId(),
@@ -232,7 +236,7 @@ public class EntityProfileRunner<EntityProfileActionType extends ActionType<Enti
     ) {
         EntityProfileRequest request = new EntityProfileRequest(detectorId, entityValue, profilesToCollect);
 
-        client
+        pluginClient
             .execute(
                 entityProfileAction,
                 request,
@@ -249,7 +253,7 @@ public class EntityProfileRunner<EntityProfileActionType extends ActionType<Enti
         ActionListener<EntityProfile> listener
     ) {
         GetRequest getRequest = new GetRequest(CommonName.JOB_INDEX, detectorId);
-        client.get(getRequest, ActionListener.wrap(getResponse -> {
+        pluginClient.get(getRequest, ActionListener.wrap(getResponse -> {
             if (getResponse != null && getResponse.isExists()) {
                 try (
                     XContentParser parser = XContentType.JSON
@@ -317,7 +321,7 @@ public class EntityProfileRunner<EntityProfileActionType extends ActionType<Enti
                         }
                         builder.lastActiveTimestampMs(entityProfileResponse.getLastActiveMs());
 
-                        client.search(lastSampleTimeRequest, ActionListener.wrap(searchResponse -> {
+                        pluginClient.search(lastSampleTimeRequest, ActionListener.wrap(searchResponse -> {
                             Optional<Long> latestSampleTimeMs = ParseUtils.getLatestDataTime(searchResponse);
 
                             if (latestSampleTimeMs.isPresent()) {

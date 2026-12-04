@@ -97,6 +97,7 @@ public class ForecastTaskManagerTests extends AbstractTimeSeriesTest {
             new ForecastTaskManager(
                 taskCacheManager,
                 client,
+                TestHelpers.delegatingPluginClient(client),
                 xContentRegistry,
                 forecastIndices,
                 clusterService,

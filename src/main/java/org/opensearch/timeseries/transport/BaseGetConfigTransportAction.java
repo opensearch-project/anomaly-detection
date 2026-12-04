@@ -37,7 +37,6 @@ import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.CheckedConsumer;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Settings;
-import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.commons.authuser.User;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
@@ -69,6 +68,7 @@ import org.opensearch.timeseries.task.TaskCacheManager;
 import org.opensearch.timeseries.task.TaskManager;
 import org.opensearch.timeseries.util.DiscoveryNodeFilterer;
 import org.opensearch.timeseries.util.ParseUtils;
+import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.timeseries.util.RestHandlerUtils;
 import org.opensearch.timeseries.util.SecurityClientUtil;
 import org.opensearch.transport.TransportService;
@@ -83,6 +83,8 @@ public abstract class BaseGetConfigTransportAction<GetConfigResponseType extends
 
     protected final ClusterService clusterService;
     protected final Client client;
+    /** Reads the config, job and state indices as the plugin subject. */
+    protected final PluginClient pluginClient;
     protected final SecurityClientUtil clientUtil;
     protected final Set<String> allProfileTypeStrs;
     protected final Set<ProfileName> allProfileTypes;
@@ -111,6 +113,7 @@ public abstract class BaseGetConfigTransportAction<GetConfigResponseType extends
         ActionFilters actionFilters,
         ClusterService clusterService,
         Client client,
+        PluginClient pluginClient,
         SecurityClientUtil clientUtil,
         Settings settings,
         NamedXContentRegistry xContentRegistry,
@@ -130,6 +133,7 @@ public abstract class BaseGetConfigTransportAction<GetConfigResponseType extends
         super(getConfigAction, transportService, actionFilters, GetConfigRequest::new);
         this.clusterService = clusterService;
         this.client = client;
+        this.pluginClient = pluginClient;
         this.clientUtil = clientUtil;
 
         List<ProfileName> allProfiles = Arrays.asList(ProfileName.values());
@@ -168,7 +172,7 @@ public abstract class BaseGetConfigTransportAction<GetConfigResponseType extends
         User user = ParseUtils.getUserContext(client);
         ActionListener<GetConfigResponseType> listener = wrapRestActionListener(actionListener, FAIL_TO_GET_CONFIG_MSG);
 
-        try (ThreadContext.StoredContext context = client.threadPool().getThreadContext().stashContext()) {
+        try {
             String resourceType = getResourceTypeFromClassName(configTypeClass.getSimpleName());
             verifyResourceAccessAndProcessRequest(
                 resourceType,
@@ -179,13 +183,12 @@ public abstract class BaseGetConfigTransportAction<GetConfigResponseType extends
                     filterByEnabled,
                     listener,
                     (config) -> getExecute(getConfigRequest, listener),
-                    client,
+                    pluginClient,
                     clusterService,
                     xContentRegistry,
                     configTypeClass
                 )
             );
-
         } catch (Exception e) {
             LOG.error(e);
             listener.onFailure(e);
@@ -206,7 +209,7 @@ public abstract class BaseGetConfigTransportAction<GetConfigResponseType extends
             MultiGetRequest.Item adJobItem = new MultiGetRequest.Item(CommonName.JOB_INDEX, configID);
             multiGetRequest.add(adJobItem);
         }
-        client
+        pluginClient
             .multiGet(
                 multiGetRequest,
                 onMultiGetResponse(listener, returnJob, returnTask, realtimeConfigTask, historicalConfigTask, configID)
@@ -389,6 +392,7 @@ public abstract class BaseGetConfigTransportAction<GetConfigResponseType extends
             Set<EntityProfileName> entityProfilesToCollect = getEntityProfilesToCollect(typesStr, all);
             EntityProfileRunnerType profileRunner = createEntityProfileRunner(
                 client,
+                pluginClient,
                 clientUtil,
                 xContentRegistry,
                 TimeSeriesSettings.NUM_MIN_SAMPLES
@@ -418,6 +422,7 @@ public abstract class BaseGetConfigTransportAction<GetConfigResponseType extends
             Set<ProfileName> profilesToCollect = getProfilesToCollect(typesStr, all);
             ProfileRunnerType profileRunner = createProfileRunner(
                 client,
+                pluginClient,
                 clientUtil,
                 xContentRegistry,
                 nodeFilter,
@@ -520,6 +525,7 @@ public abstract class BaseGetConfigTransportAction<GetConfigResponseType extends
 
     protected abstract EntityProfileRunnerType createEntityProfileRunner(
         Client client,
+        PluginClient pluginClient,
         SecurityClientUtil clientUtil,
         NamedXContentRegistry xContentRegistry,
         long requiredSamples
@@ -527,6 +533,7 @@ public abstract class BaseGetConfigTransportAction<GetConfigResponseType extends
 
     protected abstract ProfileRunnerType createProfileRunner(
         Client client,
+        PluginClient pluginClient,
         SecurityClientUtil clientUtil,
         NamedXContentRegistry xContentRegistry,
         DiscoveryNodeFilterer nodeFilter,

@@ -139,7 +139,13 @@ public class EntityProfileRunnerTests extends AbstractTimeSeriesTest {
         }).when(nodeStateManager).getConfig(any(String.class), eq(AnalysisType.AD), any(boolean.class), any(ActionListener.class));
         clientUtil = new SecurityClientUtil(nodeStateManager, Settings.EMPTY);
 
-        runner = new ADEntityProfileRunner(client, clientUtil, xContentRegistry(), requiredSamples);
+        runner = new ADEntityProfileRunner(
+            client,
+            TestHelpers.delegatingPluginClient(client),
+            clientUtil,
+            xContentRegistry(),
+            requiredSamples
+        );
 
         doAnswer(invocation -> {
             Object[] args = invocation.getArguments();

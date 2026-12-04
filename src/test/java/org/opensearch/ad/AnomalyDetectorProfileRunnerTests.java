@@ -52,6 +52,8 @@ import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.io.stream.NotSerializableExceptionWrapper;
 import org.opensearch.core.common.transport.TransportAddress;
 import org.opensearch.index.IndexNotFoundException;
+import org.opensearch.index.get.GetResult;
+import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.timeseries.AnalysisType;
 import org.opensearch.timeseries.NodeStateManager;
 import org.opensearch.timeseries.TestHelpers;
@@ -70,6 +72,7 @@ import org.opensearch.timeseries.transport.ProfileNodeResponse;
 import org.opensearch.timeseries.transport.ProfileResponse;
 import org.opensearch.timeseries.util.SecurityClientUtil;
 import org.opensearch.transport.RemoteTransportException;
+import org.opensearch.transport.client.Client;
 
 public class AnomalyDetectorProfileRunnerTests extends AbstractProfileRunnerTests {
     enum RCFPollingStatus {
@@ -620,11 +623,71 @@ public class AnomalyDetectorProfileRunnerTests extends AbstractProfileRunnerTest
         assertTrue(inProgressLatch.await(100, TimeUnit.SECONDS));
     }
 
+    /** The config and job reads go through the plugin client, so the caller's client sends no request. */
+    @SuppressWarnings("unchecked")
+    public void testConfigAndJobReadsGoThroughThePluginClient() throws IOException, InterruptedException {
+        detector = TestHelpers.randomAnomalyDetectorWithInterval(new IntervalTimeConfiguration(detectorIntervalMin, ChronoUnit.MINUTES));
+        Client callerClient = mock(Client.class);
+        Client systemClient = mock(Client.class);
+        doAnswer(invocation -> {
+            GetRequest request = invocation.getArgument(0);
+            ActionListener<GetResponse> listener = invocation.getArgument(1);
+            if (request.index().equals(ADCommonName.CONFIG_INDEX)) {
+                listener.onResponse(TestHelpers.createGetResponse(detector, detector.getId(), ADCommonName.CONFIG_INDEX));
+            } else {
+                listener
+                    .onResponse(
+                        new GetResponse(
+                            new GetResult(
+                                CommonName.JOB_INDEX,
+                                detector.getId(),
+                                SequenceNumbers.UNASSIGNED_SEQ_NO,
+                                0,
+                                -1,
+                                false,
+                                null,
+                                emptyMap(),
+                                emptyMap()
+                            )
+                        )
+                    );
+            }
+            return null;
+        }).when(systemClient).get(any(), any());
+        AnomalyDetectorProfileRunner routedRunner = new AnomalyDetectorProfileRunner(
+            callerClient,
+            TestHelpers.delegatingPluginClient(systemClient),
+            clientUtil,
+            xContentRegistry(),
+            nodeFilter,
+            requiredSamples,
+            transportService,
+            adTaskManager,
+            taskProfileRunner
+        );
+
+        final CountDownLatch done = new CountDownLatch(1);
+        routedRunner.profile(detector.getId(), ActionListener.wrap(response -> {
+            assertEquals(new DetectorProfile.Builder().state(ConfigState.DISABLED).build(), response);
+            done.countDown();
+        }, exception -> {
+            LOG.error(exception);
+            assertTrue("Should not reach here", false);
+            done.countDown();
+        }), stateOnly);
+        assertTrue(done.await(100, TimeUnit.SECONDS));
+
+        verify(systemClient, times(2)).get(any(), any());
+        verify(callerClient, never()).get(any(), any());
+        verify(callerClient, never()).execute(any(), any(), any());
+    }
+
     public void testInvalidRequiredSamples() {
         expectThrows(
             IllegalArgumentException.class,
             () -> new AnomalyDetectorProfileRunner(
                 client,
+                TestHelpers.delegatingPluginClient(client),
                 clientUtil,
                 xContentRegistry(),
                 nodeFilter,
