@@ -68,6 +68,15 @@ buildscript {
             classpath "com.diffplug.spotless:spotless-plugin-gradle:8.10.1"
         }
     }
+
+    // Newer plexus-utils/plexus-xml jars pulled onto the buildscript classpath are built for
+    // Java 17, which breaks validatePluginZipPom on the Java 11 CI matrix. Pin the Java 8
+    // compatible versions that build-tools declares when running on Java < 17.
+    if (!JavaVersion.current().isCompatibleWith(JavaVersion.VERSION_17)) {
+        configurations.classpath {
+            resolutionStrategy.force 'org.codehaus.plexus:plexus-utils:3.6.1', 'org.codehaus.plexus:plexus-xml:3.0.1'
+        }
+    }
 }
 
 plugins {

@@ -234,6 +234,16 @@ public class AnomalyDetectorRestApiIT extends AnomalyDetectorRestTestCase {
         String expectedFlattenedIndex = "opensearch-ad-plugin-result-test_flattened_detectorwithflattenresultindex";
         assertTrue("Alias for flattened result index does not exist", aliasExists(expectedFlattenedIndex));
 
+        // Only search the flattened index, and only this detector's results. Without the flag the
+        // AD search API also searches the default result indices, so other detectors' results can leak in.
+        Map<String, String> searchOnlyFlattenedIndex = ImmutableMap.of("only_query_custom_result_index", "true");
+        String flattenedIndexSearchQuery = String
+            .format(
+                Locale.ROOT,
+                "{\"size\":1,\"sort\":[{\"execution_end_time\":{\"order\":\"desc\"}}],\"query\":{\"term\":{\"detector_id\":\"%s\"}}}",
+                id
+            );
+
         // Start detector
         String startDetectorEndpoint = String.format(Locale.ROOT, TestHelpers.AD_BASE_START_DETECTOR_URL, id);
         TestHelpers.makeRequest(client(), "POST", startDetectorEndpoint, ImmutableMap.of(), (HttpEntity) null, null);
@@ -250,8 +260,8 @@ public class AnomalyDetectorRestApiIT extends AnomalyDetectorRestTestCase {
                     client(),
                     "POST",
                     TestHelpers.AD_BASE_RESULT_URI + "/_search/" + expectedFlattenedIndex,
-                    ImmutableMap.of(),
-                    new StringEntity("{\"query\":{\"match_all\":{}}}", ContentType.APPLICATION_JSON),
+                    searchOnlyFlattenedIndex,
+                    new StringEntity(flattenedIndexSearchQuery, ContentType.APPLICATION_JSON),
                     null
                 );
             searchResults = entityAsMap(searchAllResponse);
@@ -276,22 +286,32 @@ public class AnomalyDetectorRestApiIT extends AnomalyDetectorRestTestCase {
         assertFalse("Feature data list should not be empty", featureDataList.isEmpty());
 
         Map<String, Object> firstFeature = featureDataList.get(0);
-        String featureName = (String) firstFeature.get("feature_name");
+        String featureName = detector.getFeatureAttributes().get(0).getName();
+        assertEquals("Unexpected feature name in result payload", featureName, firstFeature.get("feature_name"));
         Double featureValue = ((Number) firstFeature.get("data")).doubleValue();
 
-        // Validate flattened result index mappings
-        Response getIndexResponse = TestHelpers.makeRequest(client(), "GET", expectedFlattenedIndex, ImmutableMap.of(), "", null);
-        Map<String, Object> flattenedResultIndex = entityAsMap(getIndexResponse);
-
-        String indexKey = flattenedResultIndex.keySet().stream().findFirst().orElse(null);
-        Map<String, Object> indexDetails = (Map<String, Object>) flattenedResultIndex.get(indexKey);
-        Map<String, Object> mappings = (Map<String, Object>) indexDetails.get("mappings");
-
-        assertEquals("Dynamic field is not set to true", "true", mappings.get("dynamic").toString());
-
-        Map<String, Object> properties = (Map<String, Object>) mappings.get("properties");
+        // Validate flattened result index mappings. The plugin adds the per-feature field to the
+        // mapping asynchronously, so retry for up to 30 seconds before failing.
         String expectedFieldKey = "feature_data_" + featureName;
-        assertTrue("Flattened field '" + expectedFieldKey + "' does not exist", properties.containsKey(expectedFieldKey));
+        boolean fieldFound = false;
+        for (int attempt = 0; attempt < 30 && !fieldFound; attempt++) {
+            Response getIndexResponse = TestHelpers.makeRequest(client(), "GET", expectedFlattenedIndex, ImmutableMap.of(), "", null);
+            Map<String, Object> flattenedResultIndex = entityAsMap(getIndexResponse);
+            assertFalse("Index response is empty", flattenedResultIndex.isEmpty());
+            for (Object indexDetails : flattenedResultIndex.values()) {
+                Map<String, Object> mappings = (Map<String, Object>) ((Map<String, Object>) indexDetails).get("mappings");
+                assertEquals("Dynamic field is not set to true", "true", String.valueOf(mappings.get("dynamic")));
+                Map<String, Object> properties = (Map<String, Object>) mappings.get("properties");
+                if (properties != null && properties.containsKey(expectedFieldKey)) {
+                    fieldFound = true;
+                    break;
+                }
+            }
+            if (!fieldFound) {
+                Thread.sleep(1_000);
+            }
+        }
+        assertTrue("Flattened field '" + expectedFieldKey + "' does not exist", fieldFound);
 
         // Search against flattened result index and validate value
         Response searchFlattenResultIndexResponse = TestHelpers
@@ -299,8 +319,8 @@ public class AnomalyDetectorRestApiIT extends AnomalyDetectorRestTestCase {
                 client(),
                 "POST",
                 TestHelpers.AD_BASE_RESULT_URI + "/_search/" + expectedFlattenedIndex,
-                ImmutableMap.of(),
-                new StringEntity("{\"query\":{\"match_all\":{}}}", ContentType.APPLICATION_JSON),
+                searchOnlyFlattenedIndex,
+                new StringEntity(flattenedIndexSearchQuery, ContentType.APPLICATION_JSON),
                 null
             );
         Map<String, Object> flattenedResultIndexSearchResults = entityAsMap(searchFlattenResultIndexResponse);
