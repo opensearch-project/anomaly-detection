@@ -39,7 +39,7 @@ import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.tasks.Task;
 import org.opensearch.test.OpenSearchIntegTestCase;
-import org.opensearch.timeseries.NodeStateManager;
+import org.opensearch.timeseries.TestHelpers;
 import org.opensearch.transport.TransportService;
 
 public class DeleteAnomalyDetectorActionTests extends OpenSearchIntegTestCase {
@@ -65,7 +65,7 @@ public class DeleteAnomalyDetectorActionTests extends OpenSearchIntegTestCase {
             clusterService,
             Settings.EMPTY,
             xContentRegistry(),
-            mock(NodeStateManager.class),
+            TestHelpers.createPluginClient(client()),
             adTaskManager
         );
         response = new ActionListener<DeleteResponse>() {

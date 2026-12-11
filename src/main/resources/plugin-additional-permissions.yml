@@ -19,3 +19,11 @@ index_permissions:
       - "indices:data/write/index*"
       - "indices:data/read*"
       - "indices:admin/create"
+  # Deleting a forecaster deletes its results from the default forecast result indices by query. They cannot be
+  # registered system indices because their names do not start with a dot. The grant does not cover the custom
+  # result indices that users name.
+  - index_patterns:
+      - "opensearch-forecast-results*"
+    allowed_actions:
+      - "indices:data/write/delete*"
+      - "indices:data/write/bulk*"

@@ -18,9 +18,9 @@ import org.opensearch.forecast.model.Forecaster;
 import org.opensearch.forecast.settings.ForecastSettings;
 import org.opensearch.forecast.task.ForecastTaskManager;
 import org.opensearch.timeseries.AnalysisType;
-import org.opensearch.timeseries.NodeStateManager;
 import org.opensearch.timeseries.task.TaskCacheManager;
 import org.opensearch.timeseries.transport.BaseDeleteConfigTransportAction;
+import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
 
@@ -35,7 +35,7 @@ public class DeleteForecasterTransportAction extends
         ClusterService clusterService,
         Settings settings,
         NamedXContentRegistry xContentRegistry,
-        NodeStateManager nodeStateManager,
+        PluginClient pluginClient,
         ForecastTaskManager taskManager
     ) {
         super(
@@ -45,7 +45,7 @@ public class DeleteForecasterTransportAction extends
             clusterService,
             settings,
             xContentRegistry,
-            nodeStateManager,
+            pluginClient,
             taskManager,
             DeleteForecasterAction.NAME,
             ForecastSettings.FORECAST_FILTER_BY_BACKEND_ROLES,

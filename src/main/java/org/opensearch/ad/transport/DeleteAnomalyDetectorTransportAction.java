@@ -26,8 +26,8 @@ import org.opensearch.common.inject.Inject;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.timeseries.AnalysisType;
-import org.opensearch.timeseries.NodeStateManager;
 import org.opensearch.timeseries.transport.BaseDeleteConfigTransportAction;
+import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
 
@@ -42,7 +42,7 @@ public class DeleteAnomalyDetectorTransportAction extends
         ClusterService clusterService,
         Settings settings,
         NamedXContentRegistry xContentRegistry,
-        NodeStateManager nodeStateManager,
+        PluginClient pluginClient,
         ADTaskManager adTaskManager
     ) {
         super(
@@ -52,7 +52,7 @@ public class DeleteAnomalyDetectorTransportAction extends
             clusterService,
             settings,
             xContentRegistry,
-            nodeStateManager,
+            pluginClient,
             adTaskManager,
             DeleteAnomalyDetectorAction.NAME,
             AnomalyDetectorSettings.AD_FILTER_BY_BACKEND_ROLES,

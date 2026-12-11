@@ -61,6 +61,7 @@ import org.opensearch.timeseries.transport.ProfileResponse;
 import org.opensearch.timeseries.util.DiscoveryNodeFilterer;
 import org.opensearch.timeseries.util.ExceptionUtil;
 import org.opensearch.timeseries.util.MultiResponsesDelegateActionListener;
+import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.timeseries.util.SecurityClientUtil;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
@@ -70,6 +71,8 @@ public abstract class ProfileRunner<TaskCacheManagerType extends TaskCacheManage
 
     private final Logger logger = LogManager.getLogger(ProfileRunner.class);
     protected Client client;
+    /** Reads the plugin's own indices and runs its profile action as the plugin subject. */
+    protected PluginClient pluginClient;
     protected SecurityClientUtil clientUtil;
     protected NamedXContentRegistry xContentRegistry;
     protected DiscoveryNodeFilterer nodeFilter;
@@ -88,6 +91,7 @@ public abstract class ProfileRunner<TaskCacheManagerType extends TaskCacheManage
 
     public ProfileRunner(
         Client client,
+        PluginClient pluginClient,
         SecurityClientUtil clientUtil,
         NamedXContentRegistry xContentRegistry,
         DiscoveryNodeFilterer nodeFilter,
@@ -106,6 +110,7 @@ public abstract class ProfileRunner<TaskCacheManagerType extends TaskCacheManage
     ) {
         super(requiredSamples);
         this.client = client;
+        this.pluginClient = pluginClient;
         this.clientUtil = clientUtil;
         this.xContentRegistry = xContentRegistry;
         this.nodeFilter = nodeFilter;
@@ -140,7 +145,7 @@ public abstract class ProfileRunner<TaskCacheManagerType extends TaskCacheManage
         ActionListener<ConfigProfileType> listener
     ) {
         GetRequest getConfigRequest = new GetRequest(configIndexName, configId);
-        client.get(getConfigRequest, ActionListener.wrap(getConfigResponse -> {
+        pluginClient.get(getConfigRequest, ActionListener.wrap(getConfigResponse -> {
             if (getConfigResponse != null && getConfigResponse.isExists()) {
                 try (
                     XContentParser xContentParser = XContentType.JSON
@@ -166,7 +171,7 @@ public abstract class ProfileRunner<TaskCacheManagerType extends TaskCacheManage
     protected void prepareProfile(Config config, ActionListener<ConfigProfileType> listener, Set<ProfileName> profilesToCollect) {
         String configId = config.getId();
         GetRequest getRequest = new GetRequest(CommonName.JOB_INDEX, configId);
-        client.get(getRequest, ActionListener.wrap(getResponse -> {
+        pluginClient.get(getRequest, ActionListener.wrap(getResponse -> {
             if (getResponse != null && getResponse.isExists()) {
                 try (
                     XContentParser parser = XContentType.JSON
@@ -286,10 +291,9 @@ public abstract class ProfileRunner<TaskCacheManagerType extends TaskCacheManage
                     logger.warn(CommonMessages.FAIL_TO_GET_TOTAL_ENTITIES + config.getId());
                     listener.onFailure(searchException);
                 });
-                // using the original context in listener as user roles have no permissions for internal operations like fetching a
-                // checkpoint
+                // The source index search runs with the config owner's roles; the listener runs in the caller's context
                 clientUtil
-                    .<SearchRequest, SearchResponse>asyncRequestWithInjectedSecurity(
+                    .<SearchRequest, SearchResponse>asyncRequestAsConfigOwner(
                         request,
                         client::search,
                         config.getId(),
@@ -336,10 +340,9 @@ public abstract class ProfileRunner<TaskCacheManagerType extends TaskCacheManage
                     logger.warn(CommonMessages.FAIL_TO_GET_TOTAL_ENTITIES + config.getId());
                     listener.onFailure(searchException);
                 });
-                // using the original context in listener as user roles have no permissions for internal operations like fetching a
-                // checkpoint
+                // The source index search runs with the config owner's roles; the listener runs in the caller's context
                 clientUtil
-                    .<SearchRequest, SearchResponse>asyncRequestWithInjectedSecurity(
+                    .<SearchRequest, SearchResponse>asyncRequestAsConfigOwner(
                         searchRequest,
                         client::search,
                         config.getId(),
@@ -403,7 +406,7 @@ public abstract class ProfileRunner<TaskCacheManagerType extends TaskCacheManage
                 listener.onResponse(profile.build());
             }
         } else {
-            client.execute(profileAction, profileRequest, onModelResponse(config, profiles, job, listener));
+            pluginClient.execute(profileAction, profileRequest, onModelResponse(config, profiles, job, listener));
         }
     }
 
@@ -457,7 +460,7 @@ public abstract class ProfileRunner<TaskCacheManagerType extends TaskCacheManage
                     .confirmRealtimeResultStatus(
                         config,
                         enabledTime,
-                        client,
+                        pluginClient,
                         analysisType,
                         onInittedEver(enabledTime, profileBuilder, profilesToCollect, config, totalUpdates, listener)
                     );

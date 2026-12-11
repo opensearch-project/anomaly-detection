@@ -148,6 +148,7 @@ public class StartHistoricalTests extends AbstractTimeSeriesTest {
                 settings,
                 clusterService,
                 client,
+                TestHelpers.delegatingPluginClient(client),
                 TestHelpers.xContentRegistry(),
                 anomalyDetectionIndices,
                 nodeFilter,

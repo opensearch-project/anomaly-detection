@@ -57,15 +57,32 @@ import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.util.Strings;
 import org.apache.lucene.search.TotalHits;
 import org.opensearch.Version;
+import org.opensearch.action.ActionRequest;
+import org.opensearch.action.ActionType;
 import org.opensearch.action.admin.cluster.health.ClusterHealthResponse;
 import org.opensearch.action.admin.indices.create.CreateIndexRequest;
 import org.opensearch.action.admin.indices.create.CreateIndexResponse;
 import org.opensearch.action.admin.indices.mapping.get.GetFieldMappingsResponse;
 import org.opensearch.action.admin.indices.mapping.get.GetFieldMappingsResponse.FieldMappingMetadata;
+import org.opensearch.action.delete.DeleteAction;
+import org.opensearch.action.delete.DeleteRequest;
+import org.opensearch.action.delete.DeleteResponse;
+import org.opensearch.action.get.GetAction;
+import org.opensearch.action.get.GetRequest;
 import org.opensearch.action.get.GetResponse;
+import org.opensearch.action.get.MultiGetAction;
+import org.opensearch.action.get.MultiGetRequest;
+import org.opensearch.action.get.MultiGetResponse;
+import org.opensearch.action.index.IndexAction;
+import org.opensearch.action.index.IndexRequest;
+import org.opensearch.action.index.IndexResponse;
+import org.opensearch.action.search.SearchAction;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.ShardSearchFailure;
+import org.opensearch.action.update.UpdateAction;
+import org.opensearch.action.update.UpdateRequest;
+import org.opensearch.action.update.UpdateResponse;
 import org.opensearch.ad.constant.ADCommonName;
 import org.opensearch.ad.indices.ADIndexManagement;
 import org.opensearch.ad.ml.ThresholdingResult;
@@ -106,6 +123,7 @@ import org.opensearch.common.xcontent.XContentHelper;
 import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.commons.authuser.User;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.rest.RestStatus;
@@ -162,6 +180,7 @@ import org.opensearch.timeseries.settings.TimeSeriesSettings;
 import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.transport.client.AdminClient;
 import org.opensearch.transport.client.Client;
+import org.opensearch.transport.client.support.AbstractClient;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -180,6 +199,52 @@ public class TestHelpers {
         PluginClient pluginClient = new PluginClient(client);
         pluginClient.setSubject(new NoopIdentityPlugin(client.threadPool()).getPluginSubject(null));
         return pluginClient;
+    }
+
+    /**
+     * A plugin client, backed by core's NoopPluginSubject, that hands each request to the matching method of the
+     * given client (get, multiGet, search, delete, index, update, else execute). Stubs and verifications written
+     * against those methods of a mock client then also cover the calls sent through the plugin client.
+     *
+     * @param client the client, usually a mock, that receives the calls
+     * @return a plugin client with its subject assigned
+     */
+    @SuppressWarnings("unchecked")
+    public static PluginClient delegatingPluginClient(Client client) {
+        ThreadPool threadPool = client.threadPool();
+        if (threadPool == null) {
+            // Many client mocks do not stub threadPool; the subject only needs a thread context to stash.
+            threadPool = org.mockito.Mockito.mock(ThreadPool.class);
+            org.mockito.Mockito.when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+        }
+        AbstractClient forwarding = new AbstractClient(Settings.EMPTY, threadPool) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (action == GetAction.INSTANCE) {
+                    client.get((GetRequest) request, (ActionListener<GetResponse>) listener);
+                } else if (action == MultiGetAction.INSTANCE) {
+                    client.multiGet((MultiGetRequest) request, (ActionListener<MultiGetResponse>) listener);
+                } else if (action == SearchAction.INSTANCE) {
+                    client.search((SearchRequest) request, (ActionListener<SearchResponse>) listener);
+                } else if (action == DeleteAction.INSTANCE) {
+                    client.delete((DeleteRequest) request, (ActionListener<DeleteResponse>) listener);
+                } else if (action == IndexAction.INSTANCE) {
+                    client.index((IndexRequest) request, (ActionListener<IndexResponse>) listener);
+                } else if (action == UpdateAction.INSTANCE) {
+                    client.update((UpdateRequest) request, (ActionListener<UpdateResponse>) listener);
+                } else {
+                    client.execute(action, request, listener);
+                }
+            }
+
+            @Override
+            public void close() {}
+        };
+        return createPluginClient(forwarding);
     }
 
     public static final String LEGACY_OPENDISTRO_AD_BASE_DETECTORS_URI = "/_opendistro/_anomaly_detection/detectors";

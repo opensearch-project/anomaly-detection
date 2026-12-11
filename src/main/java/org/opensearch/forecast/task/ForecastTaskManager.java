@@ -79,6 +79,7 @@ import org.opensearch.timeseries.task.TaskManager;
 import org.opensearch.timeseries.transport.JobResponse;
 import org.opensearch.timeseries.util.ExceptionUtil;
 import org.opensearch.timeseries.util.ParseUtils;
+import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
 
@@ -89,6 +90,7 @@ public class ForecastTaskManager extends
     public ForecastTaskManager(
         TaskCacheManager forecastTaskCacheManager,
         Client client,
+        PluginClient pluginClient,
         NamedXContentRegistry xContentRegistry,
         ForecastIndexManagement forecastIndices,
         ClusterService clusterService,
@@ -100,6 +102,7 @@ public class ForecastTaskManager extends
             forecastTaskCacheManager,
             clusterService,
             client,
+            pluginClient,
             ForecastIndex.STATE.getIndexName(),
             ForecastTaskType.REALTIME_TASK_TYPES,
             Collections.emptyList(),

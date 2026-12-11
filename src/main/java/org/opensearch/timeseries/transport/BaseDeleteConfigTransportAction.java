@@ -30,7 +30,6 @@ import org.opensearch.ad.model.ADTask;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Settings;
-import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.commons.authuser.User;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.rest.RestStatus;
@@ -39,7 +38,6 @@ import org.opensearch.core.xcontent.XContentParser;
 import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.tasks.Task;
 import org.opensearch.timeseries.AnalysisType;
-import org.opensearch.timeseries.NodeStateManager;
 import org.opensearch.timeseries.constant.CommonName;
 import org.opensearch.timeseries.function.ExecutorFunction;
 import org.opensearch.timeseries.indices.IndexManagement;
@@ -51,6 +49,7 @@ import org.opensearch.timeseries.model.TimeSeriesTask;
 import org.opensearch.timeseries.task.TaskCacheManager;
 import org.opensearch.timeseries.task.TaskManager;
 import org.opensearch.timeseries.util.ParseUtils;
+import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.timeseries.util.RestHandlerUtils;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
@@ -66,7 +65,8 @@ public abstract class BaseDeleteConfigTransportAction<TaskCacheManagerType exten
     private NamedXContentRegistry xContentRegistry;
     private final TaskManagerType taskManager;
     private volatile Boolean filterByEnabled;
-    private final NodeStateManager nodeStateManager;
+    /** Reads and deletes the config, job, state and result documents as the plugin subject. */
+    private final PluginClient pluginClient;
     private final AnalysisType analysisType;
     private final String stateIndex;
     private final Class<ConfigType> configTypeClass;
@@ -80,7 +80,7 @@ public abstract class BaseDeleteConfigTransportAction<TaskCacheManagerType exten
         ClusterService clusterService,
         Settings settings,
         NamedXContentRegistry xContentRegistry,
-        NodeStateManager nodeStateManager,
+        PluginClient pluginClient,
         TaskManagerType taskManager,
         String deleteConfigAction,
         Setting<Boolean> filterByBackendRoleSetting,
@@ -96,7 +96,7 @@ public abstract class BaseDeleteConfigTransportAction<TaskCacheManagerType exten
         this.clusterService = clusterService;
         this.xContentRegistry = xContentRegistry;
         this.taskManager = taskManager;
-        this.nodeStateManager = nodeStateManager;
+        this.pluginClient = pluginClient;
         filterByEnabled = filterByBackendRoleSetting.get(settings);
         clusterService.getClusterSettings().addSettingsUpdateConsumer(filterByBackendRoleSetting, it -> filterByEnabled = it);
 
@@ -114,7 +114,7 @@ public abstract class BaseDeleteConfigTransportAction<TaskCacheManagerType exten
         User user = ParseUtils.getUserContext(client);
         ActionListener<DeleteResponse> listener = wrapRestActionListener(actionListener, FAIL_TO_DELETE_CONFIG);
 
-        try (ThreadContext.StoredContext context = client.threadPool().getThreadContext().stashContext()) {
+        try {
             String resourceType = getResourceTypeFromClassName(configTypeClass.getSimpleName());
             verifyResourceAccessAndProcessRequest(
                 resourceType,
@@ -125,13 +125,12 @@ public abstract class BaseDeleteConfigTransportAction<TaskCacheManagerType exten
                     filterByEnabled,
                     listener,
                     (input) -> deleteConfigIfNotRunning(configId, listener),
-                    client,
+                    pluginClient,
                     clusterService,
                     xContentRegistry,
                     configTypeClass
                 )
             );
-
         } catch (Exception e) {
             LOG.error(e);
             listener.onFailure(e);
@@ -139,11 +138,11 @@ public abstract class BaseDeleteConfigTransportAction<TaskCacheManagerType exten
     }
 
     private void deleteConfigIfNotRunning(String configId, ActionListener<DeleteResponse> listener) {
-        nodeStateManager.getConfig(configId, analysisType, config -> {
-            if (config.isEmpty()) {
+        pluginClient.get(new GetRequest(configIndexName, configId), ActionListener.wrap(configResponse -> {
+            if (!configResponse.isExists()) {
+                // Job and task documents can remain after the config is gone, for example after an earlier partial delete,
+                // so the running checks below still apply
                 LOG.info("Can't find config {}", configId);
-                taskManager.deleteTasks(configId, () -> deleteJobDoc(configId, listener), listener);
-                return;
             }
 
             // Check if there is a realtime job or batch analysis task running
@@ -157,14 +156,17 @@ public abstract class BaseDeleteConfigTransportAction<TaskCacheManagerType exten
                     }
                 }, transportService, false, listener);
             });
-        }, listener);
+        }, exception -> {
+            LOG.error("Failed to get config " + configId, exception);
+            listener.onFailure(exception);
+        }));
     }
 
     private void deleteJobDoc(String configId, ActionListener<DeleteResponse> listener) {
         LOG.info("Delete job {}", configId);
         DeleteRequest deleteRequest = new DeleteRequest(CommonName.JOB_INDEX, configId)
             .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
-        client.delete(deleteRequest, ActionListener.wrap(response -> {
+        pluginClient.delete(deleteRequest, ActionListener.wrap(response -> {
             if (response.getResult() == DocWriteResponse.Result.DELETED || response.getResult() == DocWriteResponse.Result.NOT_FOUND) {
                 deleteStateDoc(configId, listener);
             } else {
@@ -186,7 +188,7 @@ public abstract class BaseDeleteConfigTransportAction<TaskCacheManagerType exten
     private void deleteStateDoc(String configId, ActionListener<DeleteResponse> listener) {
         LOG.info("Delete config state {}", configId);
         DeleteRequest deleteRequest = new DeleteRequest(stateIndex, configId);
-        client.delete(deleteRequest, ActionListener.wrap(response -> {
+        pluginClient.delete(deleteRequest, ActionListener.wrap(response -> {
             // whether deleted state doc or not, continue as state doc may not exist
             deleteConfigDoc(configId, listener);
         }, exception -> {
@@ -202,7 +204,7 @@ public abstract class BaseDeleteConfigTransportAction<TaskCacheManagerType exten
     private void deleteConfigDoc(String configId, ActionListener<DeleteResponse> listener) {
         LOG.info("Delete config {}", configId);
         DeleteRequest deleteRequest = new DeleteRequest(configIndexName, configId).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
-        client.delete(deleteRequest, new ActionListener<DeleteResponse>() {
+        pluginClient.delete(deleteRequest, new ActionListener<DeleteResponse>() {
             @Override
             public void onResponse(DeleteResponse deleteResponse) {
                 listener.onResponse(deleteResponse);
@@ -218,7 +220,7 @@ public abstract class BaseDeleteConfigTransportAction<TaskCacheManagerType exten
     private void getJob(String configId, ActionListener<DeleteResponse> listener, ExecutorFunction function) {
         if (clusterService.state().metadata().indices().containsKey(CommonName.JOB_INDEX)) {
             GetRequest request = new GetRequest(CommonName.JOB_INDEX).id(configId);
-            client.get(request, ActionListener.wrap(response -> onGetJobResponseForWrite(response, listener, function), exception -> {
+            pluginClient.get(request, ActionListener.wrap(response -> onGetJobResponseForWrite(response, listener, function), exception -> {
                 LOG.error("Fail to get job: " + configId, exception);
                 listener.onFailure(exception);
             }));

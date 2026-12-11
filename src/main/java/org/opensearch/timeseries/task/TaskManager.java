@@ -103,6 +103,7 @@ import org.opensearch.timeseries.settings.TimeSeriesSettings;
 import org.opensearch.timeseries.transport.JobResponse;
 import org.opensearch.timeseries.util.ExceptionUtil;
 import org.opensearch.timeseries.util.ParseUtils;
+import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.timeseries.util.RestHandlerUtils;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
@@ -117,6 +118,8 @@ public abstract class TaskManager<TaskCacheManagerType extends TaskCacheManager,
     protected final TaskCacheManagerType taskCacheManager;
     protected final ClusterService clusterService;
     protected final Client client;
+    /** Reaches the state and result indices as the plugin subject, for paths that do not clear the caller's context. */
+    protected final PluginClient pluginClient;
     protected final String stateIndex;
     protected final List<TaskTypeEnum> realTimeTaskTypes;
     private final List<TaskTypeEnum> historicalTaskTypes;
@@ -139,6 +142,7 @@ public abstract class TaskManager<TaskCacheManagerType extends TaskCacheManager,
         TaskCacheManagerType taskCacheManager,
         ClusterService clusterService,
         Client client,
+        PluginClient pluginClient,
         String stateIndex,
         List<TaskTypeEnum> realTimeTaskTypes,
         List<TaskTypeEnum> historicalTaskTypes,
@@ -159,6 +163,7 @@ public abstract class TaskManager<TaskCacheManagerType extends TaskCacheManager,
         this.taskCacheManager = taskCacheManager;
         this.clusterService = clusterService;
         this.client = client;
+        this.pluginClient = pluginClient;
         this.stateIndex = stateIndex;
         this.realTimeTaskTypes = realTimeTaskTypes;
         this.historicalTaskTypes = historicalTaskTypes;
@@ -605,7 +610,7 @@ public abstract class TaskManager<TaskCacheManagerType extends TaskCacheManager,
         searchRequest.source(sourceBuilder);
         searchRequest.indices(stateIndex);
 
-        client.search(searchRequest, ActionListener.wrap(r -> {
+        pluginClient.search(searchRequest, ActionListener.wrap(r -> {
             // https://github.com/opendistro-for-elasticsearch/anomaly-detection/pull/359#discussion_r558653132
             // getTotalHits will be null when we track_total_hits is false in the query request.
             // Add more checking here to cover some unknown cases.
@@ -986,7 +991,7 @@ public abstract class TaskManager<TaskCacheManagerType extends TaskCacheManager,
         });
 
         bulkRequest.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
-        client.execute(BulkAction.INSTANCE, bulkRequest, ActionListener.wrap(res -> {
+        pluginClient.execute(BulkAction.INSTANCE, bulkRequest, ActionListener.wrap(res -> {
             BulkItemResponse[] bulkItemResponses = res.getItems();
             if (bulkItemResponses != null && bulkItemResponses.length > 0) {
                 for (BulkItemResponse bulkItemResponse : bulkItemResponses) {
@@ -1015,7 +1020,7 @@ public abstract class TaskManager<TaskCacheManagerType extends TaskCacheManager,
         query.filter(new TermQueryBuilder(configIdFieldName, configId));
 
         request.setQuery(query);
-        client.execute(DeleteByQueryAction.INSTANCE, request, ActionListener.wrap(r -> {
+        pluginClient.execute(DeleteByQueryAction.INSTANCE, request, ActionListener.wrap(r -> {
             if (r.getBulkFailures() == null || r.getBulkFailures().size() == 0) {
                 logger.info("tasks deleted for config {}", configId);
                 deleteResultOfConfig(configId);
@@ -1042,7 +1047,7 @@ public abstract class TaskManager<TaskCacheManagerType extends TaskCacheManager,
         logger.info("Start to delete results of config {}", configId);
         DeleteByQueryRequest deleteADResultsRequest = new DeleteByQueryRequest(allResultIndexPattern);
         deleteADResultsRequest.setQuery(new TermQueryBuilder(configIdFieldName, configId));
-        client.execute(DeleteByQueryAction.INSTANCE, deleteADResultsRequest, ActionListener.wrap(response -> {
+        pluginClient.execute(DeleteByQueryAction.INSTANCE, deleteADResultsRequest, ActionListener.wrap(response -> {
             logger.debug("Successfully deleted results of config " + configId);
         }, exception -> {
             logger.error("Failed to delete results of config " + configId, exception);

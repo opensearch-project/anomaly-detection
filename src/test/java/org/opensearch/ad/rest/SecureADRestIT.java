@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Set;
 
 import org.apache.hc.core5.http.ContentType;
+import org.apache.hc.core5.http.HttpEntity;
 import org.apache.hc.core5.http.HttpHeaders;
 import org.apache.hc.core5.http.HttpHost;
 import org.apache.hc.core5.http.io.entity.StringEntity;
@@ -49,8 +50,10 @@ import org.opensearch.common.xcontent.json.JsonXContent;
 import org.opensearch.commons.authuser.User;
 import org.opensearch.commons.rest.SecureRestClientBuilder;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.core.xcontent.ToXContentObject;
 import org.opensearch.timeseries.TestHelpers;
 import org.opensearch.timeseries.model.DateRange;
+import org.opensearch.timeseries.model.Job;
 import org.opensearch.timeseries.settings.TimeSeriesSettings;
 import org.opensearch.timeseries.util.RestHandlerUtils;
 
@@ -1275,6 +1278,137 @@ public class SecureADRestIT extends AnomalyDetectorRestTestCase {
             // When filter by is disabled, we allow validating Detectors
             validateResponse = validateAnomalyDetector(detector, dogClient);
             Assert.assertNotNull("User dog validated detector successfully", validateResponse);
+        }
+    }
+
+    /**
+     * The owner reads the job and the profile of a running detector, with the task search, and then deletes it. These calls read
+     * and delete documents in the config, job, state and result indices, which the owner's role does not grant.
+     */
+    public void testOwnerReadsJobTaskAndProfileAndDeletesRunningDetector() throws IOException {
+        AnomalyDetector aliceDetector = createRandomAnomalyDetector(false, false, aliceClient);
+        String detectorId = aliceDetector.getId();
+
+        Response start = startAnomalyDetector(detectorId, null, aliceClient);
+        assertEquals(RestStatus.OK, TestHelpers.restStatus(start));
+
+        BasicHeader header = new BasicHeader(HttpHeaders.CONTENT_TYPE, "application/json");
+        ToXContentObject[] detectorJobAndTasks = getConfig(detectorId, header, true, true, aliceClient);
+        assertEquals(detectorId, ((AnomalyDetector) detectorJobAndTasks[0]).getId());
+        assertNotNull("the job document is returned", detectorJobAndTasks[1]);
+        assertTrue("the job is enabled", ((Job) detectorJobAndTasks[1]).isEnabled());
+        // The realtime task is created by the first job run, not by the start, so it is not checked here.
+
+        Response profile = getDetectorProfile(detectorId, true, "", aliceClient);
+        assertEquals(RestStatus.OK, TestHelpers.restStatus(profile));
+        assertNotNull("the profile has a state", entityAsMap(profile).get("state"));
+
+        Response stop = stopAnomalyDetector(detectorId, aliceClient, true);
+        assertEquals(RestStatus.OK, TestHelpers.restStatus(stop));
+
+        Response delete = deleteAnomalyDetector(detectorId, aliceClient);
+        assertEquals(RestStatus.OK, TestHelpers.restStatus(delete));
+
+        ResponseException missing = expectThrows(ResponseException.class, () -> getConfig(detectorId, aliceClient));
+        // With resource sharing, the sharing record is removed with the detector, so the get is refused instead
+        RestStatus expected = isResourceSharingFeatureEnabled() ? RestStatus.FORBIDDEN : RestStatus.NOT_FOUND;
+        assertEquals(expected.getStatus(), missing.getResponse().getStatusLine().getStatusCode());
+    }
+
+    /**
+     * The owner reads entity profiles of a running high cardinality detector. The entity profile action runs on the node that
+     * owns each entity, so with more than one node some of the entities are profiled on a node that did not receive the request.
+     */
+    public void testOwnerReadsEntityProfilesOfAHighCardinalityDetector() throws Exception {
+        String index = "secure-hc-entity-profile-" + System.nanoTime();
+        TestHelpers
+            .makeRequest(
+                client(),
+                "PUT",
+                "/" + index,
+                ImmutableMap.of(),
+                TestHelpers
+                    .toHttpEntity(
+                        "{\"mappings\":{\"properties\":{\"timestamp\":{\"type\":\"date\"},\"host\":{\"type\":\"keyword\"},\"value\":{\"type\":\"double\"}}}}"
+                    ),
+                null
+            );
+        List<String> hosts = ImmutableList.of("host-a", "host-b", "host-c", "host-d", "host-e", "host-f");
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MINUTES);
+        StringBuilder bulk = new StringBuilder();
+        for (int i = 0; i < 20; i++) {
+            for (String host : hosts) {
+                bulk.append("{\"index\":{}}\n");
+                bulk
+                    .append(
+                        String
+                            .format(
+                                Locale.ROOT,
+                                "{\"timestamp\":%d,\"host\":\"%s\",\"value\":%d}%n",
+                                now.minus(i, ChronoUnit.MINUTES).toEpochMilli(),
+                                host,
+                                i % 5
+                            )
+                    );
+            }
+        }
+        TestHelpers
+            .makeRequest(
+                client(),
+                "POST",
+                "/" + index + "/_bulk",
+                ImmutableMap.of("refresh", "true"),
+                TestHelpers.toHttpEntity(bulk.toString()),
+                null
+            );
+
+        String detectorJson = String
+            .format(
+                Locale.ROOT,
+                "{\"name\":\"hc-entity-profile-%d\",\"time_field\":\"timestamp\",\"indices\":[\"%s\"],"
+                    + "\"feature_attributes\":[{\"feature_name\":\"total\",\"feature_enabled\":true,"
+                    + "\"aggregation_query\":{\"total\":{\"sum\":{\"field\":\"value\"}}}}],"
+                    + "\"detection_interval\":{\"period\":{\"interval\":1,\"unit\":\"Minutes\"}},"
+                    + "\"window_delay\":{\"period\":{\"interval\":1,\"unit\":\"Minutes\"}},"
+                    + "\"category_field\":[\"host\"]}",
+                System.nanoTime(),
+                index
+            );
+        Response created = TestHelpers
+            .makeRequest(
+                aliceClient,
+                "POST",
+                TestHelpers.AD_BASE_DETECTORS_URI,
+                ImmutableMap.of(),
+                TestHelpers.toHttpEntity(detectorJson),
+                null
+            );
+        String detectorId = (String) entityAsMap(created).get("_id");
+        if (isResourceSharingFeatureEnabled()) {
+            waitForSharingVisibility(detectorId, aliceClient);
+        }
+        try {
+            assertEquals(RestStatus.OK, TestHelpers.restStatus(startAnomalyDetector(detectorId, null, aliceClient)));
+
+            for (String host : hosts) {
+                Response profile = TestHelpers
+                    .makeRequest(
+                        aliceClient,
+                        "GET",
+                        TestHelpers.AD_BASE_DETECTORS_URI + "/" + detectorId + "/" + RestHandlerUtils.PROFILE + "?_all=true",
+                        ImmutableMap.of(),
+                        TestHelpers.toHttpEntity("{\"entity\":[{\"name\":\"host\",\"value\":\"" + host + "\"}]}"),
+                        null
+                    );
+                assertEquals("entity profile of " + host, RestStatus.OK, TestHelpers.restStatus(profile));
+                Map<String, Object> body = entityAsMap(profile);
+                // is_active comes from the entity profile action on the node that owns the entity
+                assertNotNull("the profile of " + host + " says whether the entity is active: " + body, body.get("is_active"));
+            }
+        } finally {
+            stopAnomalyDetector(detectorId, aliceClient, true);
+            deleteAnomalyDetector(detectorId, aliceClient);
+            TestHelpers.makeRequest(client(), "DELETE", "/" + index, ImmutableMap.of(), (HttpEntity) null, null);
         }
     }
 

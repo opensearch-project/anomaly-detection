@@ -265,6 +265,7 @@ public class ADTaskManagerTests extends AbstractTimeSeriesTest {
                 settings,
                 clusterService,
                 client,
+                TestHelpers.delegatingPluginClient(client),
                 TestHelpers.xContentRegistry(),
                 detectionIndices,
                 nodeFilter,
@@ -849,6 +850,7 @@ public class ADTaskManagerTests extends AbstractTimeSeriesTest {
                 settings,
                 clusterService,
                 client,
+                TestHelpers.delegatingPluginClient(client),
                 TestHelpers.xContentRegistry(),
                 detectionIndices,
                 nodeFilter,
@@ -1339,6 +1341,67 @@ public class ADTaskManagerTests extends AbstractTimeSeriesTest {
         ActionListener<DeleteResponse> listener = mock(ActionListener.class);
         adTaskManager.deleteTasks(detectorId, function, listener);
         verify(function, times(1)).execute();
+    }
+
+    /**
+     * The task search, the task deletes and the result deletes of a config go through the plugin client, so a path
+     * that keeps the caller's context sends nothing on the caller's client.
+     */
+    @SuppressWarnings("unchecked")
+    public void testTaskSearchAndDeletesGoThroughThePluginClient() {
+        Client callerClient = mock(Client.class);
+        when(callerClient.threadPool()).thenReturn(threadPool);
+        Client systemClient = mock(Client.class);
+        when(systemClient.threadPool()).thenReturn(threadPool);
+        doAnswer(invocation -> {
+            ActionListener<BulkByScrollResponse> actionListener = invocation.getArgument(2);
+            BulkByScrollResponse response = mock(BulkByScrollResponse.class);
+            when(response.getBulkFailures()).thenReturn(null);
+            actionListener.onResponse(response);
+            return null;
+        }).when(systemClient).execute(any(), any(), any());
+        doAnswer(invocation -> {
+            ActionListener<SearchResponse> actionListener = invocation.getArgument(1);
+            actionListener.onFailure(new IndexNotFoundException(DETECTION_STATE_INDEX));
+            return null;
+        }).when(systemClient).search(any(), any());
+        ADTaskManager routedTaskManager = new ADTaskManager(
+            Settings.builder().put(settings).put(DELETE_AD_RESULT_WHEN_DELETE_DETECTOR.getKey(), true).build(),
+            clusterService,
+            callerClient,
+            TestHelpers.delegatingPluginClient(systemClient),
+            TestHelpers.xContentRegistry(),
+            detectionIndices,
+            nodeFilter,
+            hashRing,
+            adTaskCacheManager,
+            threadPool,
+            nodeStateManager,
+            taskProfileRunner
+        );
+
+        String detectorId = randomAlphaOfLength(5);
+        Consumer<Optional<ADTask>> taskFunction = mock(Consumer.class);
+        routedTaskManager
+            .getAndExecuteOnLatestConfigLevelTask(
+                detectorId,
+                ADTaskType.HISTORICAL_DETECTOR_TASK_TYPES,
+                taskFunction,
+                transportService,
+                false,
+                mock(ActionListener.class)
+            );
+        verify(taskFunction).accept(Optional.empty());
+
+        ExecutorFunction function = mock(ExecutorFunction.class);
+        routedTaskManager.deleteTasks(detectorId, function, mock(ActionListener.class));
+        verify(function, times(1)).execute();
+
+        verify(systemClient).search(any(), any());
+        // The task delete by query, then the result delete by query of the config.
+        verify(systemClient, times(2)).execute(eq(DeleteByQueryAction.INSTANCE), any(), any());
+        verify(callerClient, never()).search(any(), any());
+        verify(callerClient, never()).execute(any(), any(), any());
     }
 
     @SuppressWarnings("unchecked")

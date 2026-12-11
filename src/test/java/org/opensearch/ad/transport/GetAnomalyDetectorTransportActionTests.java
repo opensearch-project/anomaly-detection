@@ -100,6 +100,7 @@ public class GetAnomalyDetectorTransportActionTests extends OpenSearchSingleNode
             Mockito.mock(ActionFilters.class),
             clusterService,
             client(),
+            TestHelpers.createPluginClient(client()),
             clientUtil,
             Settings.EMPTY,
             xContentRegistry(),

@@ -38,6 +38,7 @@ import org.opensearch.timeseries.settings.TimeSeriesSettings;
 import org.opensearch.timeseries.task.TaskCacheManager;
 import org.opensearch.timeseries.transport.BaseGetConfigTransportAction;
 import org.opensearch.timeseries.util.DiscoveryNodeFilterer;
+import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.timeseries.util.SecurityClientUtil;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
@@ -52,6 +53,7 @@ public class GetForecasterTransportAction extends
         ActionFilters actionFilters,
         ClusterService clusterService,
         Client client,
+        PluginClient pluginClient,
         SecurityClientUtil clientUtil,
         Settings settings,
         NamedXContentRegistry xContentRegistry,
@@ -64,6 +66,7 @@ public class GetForecasterTransportAction extends
             actionFilters,
             clusterService,
             client,
+            pluginClient,
             clientUtil,
             settings,
             xContentRegistry,
@@ -120,16 +123,18 @@ public class GetForecasterTransportAction extends
     @Override
     protected ForecastEntityProfileRunner createEntityProfileRunner(
         Client client,
+        PluginClient pluginClient,
         SecurityClientUtil clientUtil,
         NamedXContentRegistry xContentRegistry,
         long requiredSamples
     ) {
-        return new ForecastEntityProfileRunner(client, clientUtil, xContentRegistry, TimeSeriesSettings.NUM_MIN_SAMPLES);
+        return new ForecastEntityProfileRunner(client, pluginClient, clientUtil, xContentRegistry, TimeSeriesSettings.NUM_MIN_SAMPLES);
     }
 
     @Override
     protected ForecastProfileRunner createProfileRunner(
         Client client,
+        PluginClient pluginClient,
         SecurityClientUtil clientUtil,
         NamedXContentRegistry xContentRegistry,
         DiscoveryNodeFilterer nodeFilter,
@@ -140,6 +145,7 @@ public class GetForecasterTransportAction extends
     ) {
         return new ForecastProfileRunner(
             client,
+            pluginClient,
             clientUtil,
             xContentRegistry,
             nodeFilter,
