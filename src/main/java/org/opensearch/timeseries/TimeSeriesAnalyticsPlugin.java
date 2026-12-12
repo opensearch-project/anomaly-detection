@@ -1755,17 +1755,31 @@ public class TimeSeriesAnalyticsPlugin extends Plugin
             );
     }
 
+    /** The system index names and patterns that this plugin registers, with their descriptions. */
+    public static final Map<String, String> SYSTEM_INDICES = Map
+        .of(
+            ADCommonName.CONFIG_INDEX,
+            "Anomaly detection config index",
+            ForecastCommonName.CONFIG_INDEX,
+            "Forecasting config index",
+            ALL_AD_RESULTS_INDEX_PATTERN,
+            "AD result index pattern",
+            CHECKPOINT_INDEX_NAME,
+            "AD Checkpoints index",
+            DETECTION_STATE_INDEX,
+            "AD State index",
+            FORECAST_CHECKPOINT_INDEX_NAME,
+            "Forecast Checkpoints index",
+            FORECAST_STATE_INDEX,
+            "Forecast state index",
+            JOB_INDEX,
+            "Time Series Analytics job index"
+        );
+
     @Override
     public Collection<SystemIndexDescriptor> getSystemIndexDescriptors(Settings settings) {
         List<SystemIndexDescriptor> systemIndexDescriptors = new ArrayList<>();
-        systemIndexDescriptors.add(new SystemIndexDescriptor(ADCommonName.CONFIG_INDEX, "Anomaly detection config index"));
-        systemIndexDescriptors.add(new SystemIndexDescriptor(ForecastCommonName.CONFIG_INDEX, "Forecasting config index"));
-        systemIndexDescriptors.add(new SystemIndexDescriptor(ALL_AD_RESULTS_INDEX_PATTERN, "AD result index pattern"));
-        systemIndexDescriptors.add(new SystemIndexDescriptor(CHECKPOINT_INDEX_NAME, "AD Checkpoints index"));
-        systemIndexDescriptors.add(new SystemIndexDescriptor(DETECTION_STATE_INDEX, "AD State index"));
-        systemIndexDescriptors.add(new SystemIndexDescriptor(FORECAST_CHECKPOINT_INDEX_NAME, "Forecast Checkpoints index"));
-        systemIndexDescriptors.add(new SystemIndexDescriptor(FORECAST_STATE_INDEX, "Forecast state index"));
-        systemIndexDescriptors.add(new SystemIndexDescriptor(JOB_INDEX, "Time Series Analytics job index"));
+        SYSTEM_INDICES.forEach((pattern, description) -> systemIndexDescriptors.add(new SystemIndexDescriptor(pattern, description)));
         return systemIndexDescriptors;
     }
 

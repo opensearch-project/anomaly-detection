@@ -32,10 +32,12 @@ import org.opensearch.ResourceNotFoundException;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.ActionFilters;
+import org.opensearch.action.support.ContextPreservingActionListener;
 import org.opensearch.action.support.GroupedActionListener;
 import org.opensearch.action.support.HandledTransportAction;
 import org.opensearch.cluster.routing.Preference;
 import org.opensearch.common.inject.Inject;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.rest.RestStatus;
@@ -126,284 +128,295 @@ public class SearchTopForecastResultTransportAction extends
             null
         );
 
-        client.execute(GetForecasterAction.INSTANCE, getForecasterRequest, ActionListener.wrap(getForecasterResponse -> {
-            // Make sure forecaster exists
-            if (getForecasterResponse.getForecaster() == null) {
-                throw new IllegalArgumentException(String.format(Locale.ROOT, "No forecaster found with ID %s", request.getForecasterId()));
-            }
+        // The result search below runs as the caller, so the response of the config read is handled in the caller's context.
+        ThreadContext threadContext = client.threadPool().getThreadContext();
+        client
+            .execute(
+                GetForecasterAction.INSTANCE,
+                getForecasterRequest,
+                new ContextPreservingActionListener<>(
+                    threadContext.newRestorableContext(false),
+                    ActionListener.wrap(getForecasterResponse -> {
+                        // Make sure forecaster exists
+                        if (getForecasterResponse.getForecaster() == null) {
+                            throw new IllegalArgumentException(
+                                String.format(Locale.ROOT, "No forecaster found with ID %s", request.getForecasterId())
+                            );
+                        }
 
-            Forecaster forecaster = getForecasterResponse.getForecaster();
-            // Make sure forecaster is HC
-            List<String> categoryFields = forecaster.getCategoryFields();
-            if (categoryFields == null || categoryFields.isEmpty()) {
-                throw new IllegalArgumentException(
-                    String.format(Locale.ROOT, "No category fields found for forecaster ID %s", request.getForecasterId())
-                );
-            }
+                        Forecaster forecaster = getForecasterResponse.getForecaster();
+                        // Make sure forecaster is HC
+                        List<String> categoryFields = forecaster.getCategoryFields();
+                        if (categoryFields == null || categoryFields.isEmpty()) {
+                            throw new IllegalArgumentException(
+                                String.format(Locale.ROOT, "No category fields found for forecaster ID %s", request.getForecasterId())
+                            );
+                        }
 
-            // Validating the category fields. Setting the list to be all category fields,
-            // unless otherwise specified
-            if (request.getSplitBy() == null || request.getSplitBy().isEmpty()) {
-                request.setSplitBy(categoryFields);
-            } else {
-                for (String categoryField : request.getSplitBy()) {
-                    if (!categoryFields.contains(categoryField)) {
-                        throw new IllegalArgumentException(
-                            String
-                                .format(
-                                    Locale.ROOT,
-                                    "Category field %s doesn't exist for forecaster ID %s",
-                                    categoryField,
-                                    request.getForecasterId()
-                                )
-                        );
-                    }
-                }
-            }
-
-            // Validating run once tasks if runOnce is true. Setting the task id to the
-            // latest run once task's ID, unless otherwise specified
-            if (request.isRunOnce() == true && Strings.isNullOrEmpty(request.getTaskId())) {
-                ForecastTask runOnceTask = getForecasterResponse.getRunOnceTask();
-                if (runOnceTask == null) {
-                    throw new ResourceNotFoundException(
-                        String.format(Locale.ROOT, "No latest run once tasks found for forecaster ID %s", request.getForecasterId())
-                    );
-                }
-                request.setTaskId(runOnceTask.getTaskId());
-            }
-
-            // Validating the size. If nothing passed use default
-            if (request.getSize() == null) {
-                request.setSize(DEFAULT_SIZE);
-            } else if (request.getSize() > MAX_SIZE) {
-                throw new IllegalArgumentException("Size cannot exceed " + MAX_SIZE);
-            } else if (request.getSize() <= 0) {
-                throw new IllegalArgumentException("Size must be a positive integer");
-            }
-
-            /* Generating the search request which will contain the generated query
-               Example query:
-            
-            MAX_CONFIDENCE_INTERVAL_WIDTH:
-            ```
-            {
-                "size": 0,
-                "query": {
-                    "bool": {
-                        "filter": [
-                            {
-                                "range": {
-                                    "data_end_time": {
-                                        "from": 1714577942116,
-                                        "to": 1714578542116,
-                                        "include_lower": true,
-                                        "include_upper": false,
-                                        "boost": 1
-                                    }
-                                }
-                            },
-                            {
-                                "exists": {
-                                    "field": "forecast_value",
-                                    "boost": 1
-                                }
-                            },
-                            {
-                                "term": {
-                                    "horizon_index": {
-                                        "value": 24,
-                                        "boost": 1
-                                    }
-                                }
-                            },
-                            {
-                                "term": {
-                                    "task_id": {
-                                        "value": "3XvS_pYBq3NQruYpErOs",
-                                        "boost": 1
-                                    }
-                                }
-                            }
-                        ],
-                        "adjust_pure_negative": true,
-                        "boost": 1
-                    }
-                },
-                "track_total_hits": -1,
-                "aggregations": {
-                    "term_agg": {
-                        "terms": {
-                            "field": "entity_id",
-                            "size": 5,
-                            "min_doc_count": 1,
-                            "shard_min_doc_count": 0,
-                            "show_term_doc_count_error": false,
-                            "order": [
-                                {
-                                    "MAX_CONFIDENCE_INTERVAL_WIDTH": "desc"
-                                },
-                                {
-                                    "_key": "asc"
-                                }
-                            ]
-                        },
-                        "aggregations": {
-                            "MAX_CONFIDENCE_INTERVAL_WIDTH": {
-                                "max": {
-                                    "field": "confidence_interval_width"
+                        // Validating the category fields. Setting the list to be all category fields,
+                        // unless otherwise specified
+                        if (request.getSplitBy() == null || request.getSplitBy().isEmpty()) {
+                            request.setSplitBy(categoryFields);
+                        } else {
+                            for (String categoryField : request.getSplitBy()) {
+                                if (!categoryFields.contains(categoryField)) {
+                                    throw new IllegalArgumentException(
+                                        String
+                                            .format(
+                                                Locale.ROOT,
+                                                "Category field %s doesn't exist for forecaster ID %s",
+                                                categoryField,
+                                                request.getForecasterId()
+                                            )
+                                    );
                                 }
                             }
                         }
-                    }
-                }
-            }
-            ```
-            
-            DISTANCE_TO_THRESHOLD_VALUE:
-            ```
-            Request:
-            {
-                "size": 0,
-                "query": {
-                    "bool": {
-                        "filter": [
-                            {
-                                "range": {
-                                    "data_end_time": {
-                                        "from": 1714576779221,
-                                        "to": 1714577379221,
-                                        "include_lower": true,
-                                        "include_upper": false,
-                                        "boost": 1
-                                    }
-                                }
-                            },
-                            {
-                                "exists": {
-                                    "field": "forecast_value",
+
+                        // Validating run once tasks if runOnce is true. Setting the task id to the
+                        // latest run once task's ID, unless otherwise specified
+                        if (request.isRunOnce() == true && Strings.isNullOrEmpty(request.getTaskId())) {
+                            ForecastTask runOnceTask = getForecasterResponse.getRunOnceTask();
+                            if (runOnceTask == null) {
+                                throw new ResourceNotFoundException(
+                                    String
+                                        .format(
+                                            Locale.ROOT,
+                                            "No latest run once tasks found for forecaster ID %s",
+                                            request.getForecasterId()
+                                        )
+                                );
+                            }
+                            request.setTaskId(runOnceTask.getTaskId());
+                        }
+
+                        // Validating the size. If nothing passed use default
+                        if (request.getSize() == null) {
+                            request.setSize(DEFAULT_SIZE);
+                        } else if (request.getSize() > MAX_SIZE) {
+                            throw new IllegalArgumentException("Size cannot exceed " + MAX_SIZE);
+                        } else if (request.getSize() <= 0) {
+                            throw new IllegalArgumentException("Size must be a positive integer");
+                        }
+
+                        /* Generating the search request which will contain the generated query
+                           Example query:
+                        
+                        MAX_CONFIDENCE_INTERVAL_WIDTH:
+                        ```
+                        {
+                            "size": 0,
+                            "query": {
+                                "bool": {
+                                    "filter": [
+                                        {
+                                            "range": {
+                                                "data_end_time": {
+                                                    "from": 1714577942116,
+                                                    "to": 1714578542116,
+                                                    "include_lower": true,
+                                                    "include_upper": false,
+                                                    "boost": 1
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "exists": {
+                                                "field": "forecast_value",
+                                                "boost": 1
+                                            }
+                                        },
+                                        {
+                                            "term": {
+                                                "horizon_index": {
+                                                    "value": 24,
+                                                    "boost": 1
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "term": {
+                                                "task_id": {
+                                                    "value": "3XvS_pYBq3NQruYpErOs",
+                                                    "boost": 1
+                                                }
+                                            }
+                                        }
+                                    ],
+                                    "adjust_pure_negative": true,
                                     "boost": 1
                                 }
                             },
-                            {
-                                "range": {
-                                    "forecast_value": {
-                                        "from": null,
-                                        "to": 7000,
-                                        "include_lower": true,
-                                        "include_upper": true,
-                                        "boost": 1
+                            "track_total_hits": -1,
+                            "aggregations": {
+                                "term_agg": {
+                                    "terms": {
+                                        "field": "entity_id",
+                                        "size": 5,
+                                        "min_doc_count": 1,
+                                        "shard_min_doc_count": 0,
+                                        "show_term_doc_count_error": false,
+                                        "order": [
+                                            {
+                                                "MAX_CONFIDENCE_INTERVAL_WIDTH": "desc"
+                                            },
+                                            {
+                                                "_key": "asc"
+                                            }
+                                        ]
+                                    },
+                                    "aggregations": {
+                                        "MAX_CONFIDENCE_INTERVAL_WIDTH": {
+                                            "max": {
+                                                "field": "confidence_interval_width"
+                                            }
+                                        }
                                     }
-                                }
-                            },
-                            {
-                                "term": {
-                                    "task_id": {
-                                        "value": "aTePMZcBZk7_vSaJPLkG",
-                                        "boost": 1
-                                    }
-                                }
-                            }
-                        ],
-                        "adjust_pure_negative": true,
-                        "boost": 1
-                    }
-                },
-                "track_total_hits": -1,
-                "aggregations": {
-                    "term_agg": {
-                        "terms": {
-                            "field": "entity_id",
-                            "size": 5,
-                            "min_doc_count": 1,
-                            "shard_min_doc_count": 0,
-                            "show_term_doc_count_error": false,
-                            "order": [
-                                {
-                                    "DISTANCE_TO_THRESHOLD_VALUE": "asc"
-                                },
-                                {
-                                    "_key": "asc"
-                                }
-                            ]
-                        },
-                        "aggregations": {
-                            "DISTANCE_TO_THRESHOLD_VALUE": {
-                                "min": {
-                                    "field": "forecast_value"
                                 }
                             }
                         }
-                    }
-                }
-            }
-            
-            response:
-            {
-                "took": 8,
-                "timed_out": false,
-                "terminated_early": true,
-                "_shards": {
-                    "total": 1,
-                    "successful": 1,
-                    "skipped": 0,
-                    "failed": 0
-                },
-                "hits": {
-                    "max_score": null,
-                    "hits": []
-                },
-                "aggregations": {
-                    "term_agg": {
-                        "doc_count_error_upper_bound": 0,
-                        "sum_other_doc_count": 0,
-                        "buckets": [
-                            {
-                                "key": "forecast-E-vaxv98R4mafucShDt9Pg_entity_VRpz7ZMSS8npZWtQ-hjdbQ",
-                                "doc_count": 24,
-                                "DISTANCE_TO_THRESHOLD_VALUE": {
-                                    "value": 5633.09
+                        ```
+                        
+                        DISTANCE_TO_THRESHOLD_VALUE:
+                        ```
+                        Request:
+                        {
+                            "size": 0,
+                            "query": {
+                                "bool": {
+                                    "filter": [
+                                        {
+                                            "range": {
+                                                "data_end_time": {
+                                                    "from": 1714576779221,
+                                                    "to": 1714577379221,
+                                                    "include_lower": true,
+                                                    "include_upper": false,
+                                                    "boost": 1
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "exists": {
+                                                "field": "forecast_value",
+                                                "boost": 1
+                                            }
+                                        },
+                                        {
+                                            "range": {
+                                                "forecast_value": {
+                                                    "from": null,
+                                                    "to": 7000,
+                                                    "include_lower": true,
+                                                    "include_upper": true,
+                                                    "boost": 1
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "term": {
+                                                "task_id": {
+                                                    "value": "aTePMZcBZk7_vSaJPLkG",
+                                                    "boost": 1
+                                                }
+                                            }
+                                        }
+                                    ],
+                                    "adjust_pure_negative": true,
+                                    "boost": 1
                                 }
                             },
-                            {
-                                "key": "forecast-E-vaxv98R4mafucShDt9Pg_entity_f3GX1evYZiD7tOuC1wl3JQ",
-                                "doc_count": 2,
-                                "DISTANCE_TO_THRESHOLD_VALUE": {
-                                    "value": 6959.3076
+                            "track_total_hits": -1,
+                            "aggregations": {
+                                "term_agg": {
+                                    "terms": {
+                                        "field": "entity_id",
+                                        "size": 5,
+                                        "min_doc_count": 1,
+                                        "shard_min_doc_count": 0,
+                                        "show_term_doc_count_error": false,
+                                        "order": [
+                                            {
+                                                "DISTANCE_TO_THRESHOLD_VALUE": "asc"
+                                            },
+                                            {
+                                                "_key": "asc"
+                                            }
+                                        ]
+                                    },
+                                    "aggregations": {
+                                        "DISTANCE_TO_THRESHOLD_VALUE": {
+                                            "min": {
+                                                "field": "forecast_value"
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                        ]
-                    }
-                }
-            }
-            ```
-            */
-            SearchRequest searchRequest = generateQuery(request, forecaster);
+                        }
+                        
+                        response:
+                        {
+                            "took": 8,
+                            "timed_out": false,
+                            "terminated_early": true,
+                            "_shards": {
+                                "total": 1,
+                                "successful": 1,
+                                "skipped": 0,
+                                "failed": 0
+                            },
+                            "hits": {
+                                "max_score": null,
+                                "hits": []
+                            },
+                            "aggregations": {
+                                "term_agg": {
+                                    "doc_count_error_upper_bound": 0,
+                                    "sum_other_doc_count": 0,
+                                    "buckets": [
+                                        {
+                                            "key": "forecast-E-vaxv98R4mafucShDt9Pg_entity_VRpz7ZMSS8npZWtQ-hjdbQ",
+                                            "doc_count": 24,
+                                            "DISTANCE_TO_THRESHOLD_VALUE": {
+                                                "value": 5633.09
+                                            }
+                                        },
+                                        {
+                                            "key": "forecast-E-vaxv98R4mafucShDt9Pg_entity_f3GX1evYZiD7tOuC1wl3JQ",
+                                            "doc_count": 2,
+                                            "DISTANCE_TO_THRESHOLD_VALUE": {
+                                                "value": 6959.3076
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                        ```
+                        */
+                        SearchRequest searchRequest = generateQuery(request, forecaster);
 
-            // Adding search over any custom result indices
-            if (!Strings.isNullOrEmpty(forecaster.getCustomResultIndexPattern())) {
-                searchRequest.indices(forecaster.getCustomResultIndexPattern());
-            }
+                        // Adding search over any custom result indices
+                        if (!Strings.isNullOrEmpty(forecaster.getCustomResultIndexPattern())) {
+                            searchRequest.indices(forecaster.getCustomResultIndexPattern());
+                        }
 
-            // Utilizing the existing search() from SearchHandler to handle security
-            // permissions. Both user role
-            // and backend role filtering is handled in there, and any error will be
-            // propagated up and
-            // returned as a failure in this Listener.
-            // This same method is used for security handling for the search results action.
-            // Since this action
-            // is doing fundamentally the same thing, we can reuse the security logic here.
-            logger.debug("top forecast request:" + searchRequest);
-            searchHandler
-                .search(
-                    searchRequest,
-                    ForecastCommonName.FORECAST_RESOURCE_TYPE,
-                    onSearchResponse(request, categoryFields, forecaster, listener)
-                );
-        }, exception -> {
-            logger.error("Failed to get top forecast results", exception);
-            listener.onFailure(exception);
-        }));
+                        // The query holds the caller's filter query and subaggregations, and the forecast result indices are not
+                        // system indices of this plugin, so the search runs as the caller.
+                        logger.debug("top forecast request:" + searchRequest);
+                        searchHandler
+                            .searchCallerSource(
+                                searchRequest,
+                                ForecastCommonName.FORECAST_RESOURCE_TYPE,
+                                onSearchResponse(request, categoryFields, forecaster, listener)
+                            );
+                    }, exception -> {
+                        logger.error("Failed to get top forecast results", exception);
+                        listener.onFailure(exception);
+                    })
+                )
+            );
 
     }
 
@@ -578,7 +591,7 @@ public class SearchTopForecastResultTransportAction extends
             }
         }, e -> listener.onFailure(new IllegalArgumentException(failure, e)));
 
-        searchHandler.search(searchRequest, ForecastCommonName.FORECAST_RESOURCE_TYPE, searchResponseListener);
+        searchHandler.searchCallerSource(searchRequest, ForecastCommonName.FORECAST_RESOURCE_TYPE, searchResponseListener);
     }
 
     private Map<String, Object> convertMap(Map<String, String> stringMap) {

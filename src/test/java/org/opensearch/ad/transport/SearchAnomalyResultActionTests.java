@@ -15,6 +15,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.opensearch.ad.indices.ADIndexManagement.ALL_AD_RESULTS_INDEX_PATTERN;
@@ -30,12 +31,15 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 
+import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.BytesRef;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 import org.opensearch.action.search.MultiSearchResponse;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
+import org.opensearch.action.search.ShardSearchFailure;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.action.support.PlainActionFuture;
@@ -50,13 +54,21 @@ import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.rest.RestStatus;
+import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.search.DocValueFormat;
+import org.opensearch.search.SearchHit;
+import org.opensearch.search.SearchHits;
+import org.opensearch.search.SearchService;
 import org.opensearch.search.aggregations.Aggregation;
 import org.opensearch.search.aggregations.Aggregations;
 import org.opensearch.search.aggregations.BucketOrder;
 import org.opensearch.search.aggregations.InternalOrder;
 import org.opensearch.search.aggregations.bucket.terms.StringTerms;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregator;
+import org.opensearch.search.builder.SearchSourceBuilder;
+import org.opensearch.search.collapse.CollapseBuilder;
+import org.opensearch.search.internal.InternalSearchResponse;
 import org.opensearch.tasks.Task;
 import org.opensearch.telemetry.tracing.noop.NoopTracer;
 import org.opensearch.threadpool.ThreadPool;
@@ -124,7 +136,8 @@ public class SearchAnomalyResultActionTests extends HistoricalAnalysisIntegTestC
             clusterService,
             indexNameExpressionResolver,
             client,
-            TestHelpers.createPluginClient(client)
+            TestHelpers.createPluginClient(client),
+            mock(SearchService.class)
         );
     }
 
@@ -177,15 +190,12 @@ public class SearchAnomalyResultActionTests extends HistoricalAnalysisIntegTestC
 
         when(searchResponse.getAggregations()).thenReturn(aggregations);
 
+        // No detector uses a custom result index, so the default result indices and the other index are searched as
+        // separate groups.
+        SearchRequest callerRequest = new SearchRequest(ALL_AD_RESULTS_INDEX_PATTERN, "other-index");
         action
-            .processSingleSearchResponse(
-                searchResponse,
-                mock(SearchRequest.class),
-                mock(PlainActionFuture.class),
-                new HashSet<>(),
-                new ArrayList<>()
-            );
-        verify(searchHandler).search(any(), eq(ADCommonName.AD_RESOURCE_TYPE), any());
+            .processSingleSearchResponse(searchResponse, callerRequest, mock(PlainActionFuture.class), new HashSet<>(), new ArrayList<>());
+        assertSearchedGroups(new String[] { ALL_AD_RESULTS_INDEX_PATTERN });
     }
 
     @Test
@@ -210,15 +220,12 @@ public class SearchAnomalyResultActionTests extends HistoricalAnalysisIntegTestC
 
         when(searchResponse.getAggregations()).thenReturn(aggregations);
 
+        // No detector uses a custom result index, so the default result indices and the other index are searched as
+        // separate groups.
+        SearchRequest callerRequest = new SearchRequest(ALL_AD_RESULTS_INDEX_PATTERN, "other-index");
         action
-            .processSingleSearchResponse(
-                searchResponse,
-                mock(SearchRequest.class),
-                mock(PlainActionFuture.class),
-                new HashSet<>(),
-                new ArrayList<>()
-            );
-        verify(searchHandler).search(any(), eq(ADCommonName.AD_RESOURCE_TYPE), any());
+            .processSingleSearchResponse(searchResponse, callerRequest, mock(PlainActionFuture.class), new HashSet<>(), new ArrayList<>());
+        assertSearchedGroups(new String[] { ALL_AD_RESULTS_INDEX_PATTERN });
     }
 
     @Test
@@ -276,7 +283,132 @@ public class SearchAnomalyResultActionTests extends HistoricalAnalysisIntegTestC
         action.doExecute(mock(Task.class), request, future);
         verify(client).execute(any(), any(SearchRequest.class), any());
         verify(client).multiSearch(any(), any());
-        verify(searchHandler).search(any(), eq(ADCommonName.AD_RESOURCE_TYPE), any());
+        ArgumentCaptor<SearchRequest> searched = ArgumentCaptor.forClass(SearchRequest.class);
+        verify(searchHandler).searchCallerSource(searched.capture(), eq(ADCommonName.AD_RESOURCE_TYPE), any());
+        assertArrayEquals(new String[] { "opensearch-ad-plugin-result-test" }, searched.getValue().indices());
+    }
+
+    /**
+     * The default result indices and the custom result indices are searched separately, each through the handler that
+     * picks its client, and the two responses are merged.
+     */
+    @SuppressWarnings("unchecked")
+    @Test
+    public void testDefaultAndCustomResultIndicesAreSearchedSeparatelyAndMerged() {
+        SearchRequest request = new SearchRequest()
+            .indices(ALL_AD_RESULTS_INDEX_PATTERN, "opensearch-ad-plugin-result-test")
+            .source(new SearchSourceBuilder().query(QueryBuilders.matchAllQuery()).from(1).size(2));
+        List<SearchRequest> searched = new ArrayList<>();
+        doAnswer(invocation -> {
+            SearchRequest group = invocation.getArgument(0);
+            searched.add(group);
+            float score = group.indices()[0].equals(ALL_AD_RESULTS_INDEX_PATTERN) ? 1f : 2f;
+            ((ActionListener<SearchResponse>) invocation.getArgument(2)).onResponse(response(group.indices()[0], score, score + 2));
+            return null;
+        }).when(searchHandler).searchCallerSource(any(), eq(ADCommonName.AD_RESOURCE_TYPE), any());
+        PlainActionFuture<SearchResponse> merged = PlainActionFuture.newFuture();
+
+        action
+            .processMultiSearchResponse(
+                readable(1),
+                List.of("opensearch-ad-plugin-result-test"),
+                new ArrayList<>(List.of(ALL_AD_RESULTS_INDEX_PATTERN)),
+                request,
+                merged
+            );
+
+        assertEquals(2, searched.size());
+        assertArrayEquals(new String[] { ALL_AD_RESULTS_INDEX_PATTERN }, searched.get(0).indices());
+        assertArrayEquals(new String[] { "opensearch-ad-plugin-result-test" }, searched.get(1).indices());
+        for (SearchRequest group : searched) {
+            assertEquals(0, group.source().from());
+            assertEquals(3, group.source().size());
+        }
+        SearchResponse response = merged.actionGet();
+        assertEquals(4, response.getHits().getTotalHits().value());
+        // Scores 4, 3, 2, 1 across the groups; the page starts at 1 and holds 2 hits.
+        assertEquals(List.of(3f, 2f), Arrays.stream(response.getHits().getHits()).map(SearchHit::getScore).toList());
+    }
+
+    @Test
+    public void testCollapseIsRefusedAcrossDefaultAndCustomResultIndices() {
+        SearchRequest request = new SearchRequest()
+            .indices(ALL_AD_RESULTS_INDEX_PATTERN, "opensearch-ad-plugin-result-test")
+            .source(new SearchSourceBuilder().collapse(new CollapseBuilder("model_id")));
+        PlainActionFuture<SearchResponse> future = PlainActionFuture.newFuture();
+        action
+            .processMultiSearchResponse(
+                readable(1),
+                List.of("opensearch-ad-plugin-result-test"),
+                new ArrayList<>(List.of(ALL_AD_RESULTS_INDEX_PATTERN)),
+                request,
+                future
+            );
+        expectThrows(IllegalArgumentException.class, future::actionGet);
+        verify(searchHandler, never()).searchCallerSource(any(), any(), any());
+    }
+
+    /** Checks the first group that reached the handler; the second follows only after the first responds. */
+    private void assertSearchedGroups(String[] first) {
+        ArgumentCaptor<SearchRequest> searched = ArgumentCaptor.forClass(SearchRequest.class);
+        verify(searchHandler).searchCallerSource(searched.capture(), eq(ADCommonName.AD_RESOURCE_TYPE), any());
+        assertArrayEquals(first, searched.getValue().indices());
+    }
+
+    /** A custom result group that the caller cannot read adds no results to the default result group. */
+    @SuppressWarnings("unchecked")
+    @Test
+    public void testAForbiddenCustomResultGroupAddsNoResults() {
+        SearchRequest request = new SearchRequest()
+            .indices(ALL_AD_RESULTS_INDEX_PATTERN, "opensearch-ad-plugin-result-test")
+            .source(new SearchSourceBuilder().query(QueryBuilders.matchAllQuery()));
+        doAnswer(invocation -> {
+            SearchRequest group = invocation.getArgument(0);
+            ActionListener<SearchResponse> listener = invocation.getArgument(2);
+            if (group.indices()[0].equals(ALL_AD_RESULTS_INDEX_PATTERN)) {
+                listener.onResponse(response(ALL_AD_RESULTS_INDEX_PATTERN, 1f));
+            } else {
+                listener.onFailure(new org.opensearch.OpenSearchSecurityException("no permissions", RestStatus.FORBIDDEN));
+            }
+            return null;
+        }).when(searchHandler).searchCallerSource(any(), eq(ADCommonName.AD_RESOURCE_TYPE), any());
+        PlainActionFuture<SearchResponse> merged = PlainActionFuture.newFuture();
+        action
+            .processMultiSearchResponse(
+                readable(1),
+                List.of("opensearch-ad-plugin-result-test"),
+                new ArrayList<>(List.of(ALL_AD_RESULTS_INDEX_PATTERN)),
+                request,
+                merged
+            );
+        assertEquals(1, merged.actionGet().getHits().getHits().length);
+    }
+
+    private static MultiSearchResponse readable(int count) {
+        MultiSearchResponse.Item[] items = new MultiSearchResponse.Item[count];
+        for (int i = 0; i < count; i++) {
+            items[i] = new MultiSearchResponse.Item(mock(SearchResponse.class), null);
+        }
+        return new MultiSearchResponse(items, 1);
+    }
+
+    private static SearchResponse response(String index, float... scores) {
+        SearchHit[] hits = new SearchHit[scores.length];
+        for (int i = 0; i < scores.length; i++) {
+            hits[i] = new SearchHit(i, index + "-" + i, Collections.emptyMap(), Collections.emptyMap());
+            hits[i].score(scores[i]);
+        }
+        SearchHits searchHits = new SearchHits(hits, new TotalHits(scores.length, TotalHits.Relation.EQUAL_TO), scores[scores.length - 1]);
+        return new SearchResponse(
+            new InternalSearchResponse(searchHits, null, null, null, false, null, 1),
+            null,
+            1,
+            1,
+            0,
+            1,
+            ShardSearchFailure.EMPTY_ARRAY,
+            SearchResponse.Clusters.EMPTY
+        );
     }
 
     @Test
