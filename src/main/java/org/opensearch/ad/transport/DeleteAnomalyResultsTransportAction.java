@@ -16,6 +16,7 @@ import static org.opensearch.ad.constant.ADCommonName.AD_RESOURCE_TYPE;
 import static org.opensearch.ad.settings.AnomalyDetectorSettings.AD_FILTER_BY_BACKEND_ROLES;
 import static org.opensearch.timeseries.util.RestHandlerUtils.wrapRestActionListener;
 
+import java.util.Optional;
 import java.util.Set;
 
 import org.apache.logging.log4j.LogManager;
@@ -40,6 +41,7 @@ import org.opensearch.tasks.Task;
 import org.opensearch.timeseries.resources.ResourceSharingClientAccessor;
 import org.opensearch.timeseries.util.ParseUtils;
 import org.opensearch.timeseries.util.PluginClient;
+import org.opensearch.timeseries.util.PluginIndexSearchCheck;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
 
@@ -71,6 +73,12 @@ public class DeleteAnomalyResultsTransportAction extends HandledTransportAction<
     @Override
     protected void doExecute(Task task, DeleteByQueryRequest request, ActionListener<BulkByScrollResponse> actionListener) {
         ActionListener<BulkByScrollResponse> listener = wrapRestActionListener(actionListener, FAIL_TO_DELETE_AD_RESULT);
+        // The plugin runs this delete, so the caller's query must not read other documents.
+        Optional<String> refused = PluginIndexSearchCheck.refusedPart(request.getSearchRequest().source());
+        if (refused.isPresent()) {
+            listener.onFailure(new IllegalArgumentException("This delete does not accept " + refused.get()));
+            return;
+        }
         delete(request, listener);
     }
 

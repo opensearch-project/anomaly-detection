@@ -37,6 +37,6 @@ public class SearchAnomalyDetectorTransportAction extends HandledTransportAction
 
     @Override
     protected void doExecute(Task task, SearchRequest request, ActionListener<SearchResponse> listener) {
-        searchHandler.search(request, ADCommonName.AD_RESOURCE_TYPE, listener);
+        searchHandler.searchCallerSource(request, ADCommonName.AD_RESOURCE_TYPE, listener);
     }
 }

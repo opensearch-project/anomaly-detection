@@ -13,6 +13,7 @@ package org.opensearch.ad.transport;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -177,15 +178,12 @@ public class SearchAnomalyResultActionTests extends HistoricalAnalysisIntegTestC
 
         when(searchResponse.getAggregations()).thenReturn(aggregations);
 
+        // The custom result index that the caller named is not used by any detector, so only the default index is searched.
+        SearchRequest callerRequest = new SearchRequest(ALL_AD_RESULTS_INDEX_PATTERN, "other-index");
         action
-            .processSingleSearchResponse(
-                searchResponse,
-                mock(SearchRequest.class),
-                mock(PlainActionFuture.class),
-                new HashSet<>(),
-                new ArrayList<>()
-            );
-        verify(searchHandler).search(any(), eq(ADCommonName.AD_RESOURCE_TYPE), any());
+            .processSingleSearchResponse(searchResponse, callerRequest, mock(PlainActionFuture.class), new HashSet<>(), new ArrayList<>());
+        verify(searchHandler).searchCallerSource(same(callerRequest), eq(ADCommonName.AD_RESOURCE_TYPE), any());
+        assertArrayEquals(new String[] { ALL_AD_RESULTS_INDEX_PATTERN }, callerRequest.indices());
     }
 
     @Test
@@ -210,15 +208,12 @@ public class SearchAnomalyResultActionTests extends HistoricalAnalysisIntegTestC
 
         when(searchResponse.getAggregations()).thenReturn(aggregations);
 
+        // The custom result index that the caller named is not used by any detector, so only the default index is searched.
+        SearchRequest callerRequest = new SearchRequest(ALL_AD_RESULTS_INDEX_PATTERN, "other-index");
         action
-            .processSingleSearchResponse(
-                searchResponse,
-                mock(SearchRequest.class),
-                mock(PlainActionFuture.class),
-                new HashSet<>(),
-                new ArrayList<>()
-            );
-        verify(searchHandler).search(any(), eq(ADCommonName.AD_RESOURCE_TYPE), any());
+            .processSingleSearchResponse(searchResponse, callerRequest, mock(PlainActionFuture.class), new HashSet<>(), new ArrayList<>());
+        verify(searchHandler).searchCallerSource(same(callerRequest), eq(ADCommonName.AD_RESOURCE_TYPE), any());
+        assertArrayEquals(new String[] { ALL_AD_RESULTS_INDEX_PATTERN }, callerRequest.indices());
     }
 
     @Test
@@ -276,7 +271,7 @@ public class SearchAnomalyResultActionTests extends HistoricalAnalysisIntegTestC
         action.doExecute(mock(Task.class), request, future);
         verify(client).execute(any(), any(SearchRequest.class), any());
         verify(client).multiSearch(any(), any());
-        verify(searchHandler).search(any(), eq(ADCommonName.AD_RESOURCE_TYPE), any());
+        verify(searchHandler).searchCallerSourceWithReadableIndices(any(), eq(ADCommonName.AD_RESOURCE_TYPE), any());
     }
 
     @Test

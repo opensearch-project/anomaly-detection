@@ -14,19 +14,25 @@ package org.opensearch.timeseries.transport.handler;
 import static org.opensearch.timeseries.util.ParseUtils.isAdmin;
 import static org.opensearch.timeseries.util.RestHandlerUtils.wrapRestActionListener;
 
+import java.util.Arrays;
+import java.util.Optional;
+
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.regex.Regex;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.commons.authuser.User;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.timeseries.TimeSeriesAnalyticsPlugin;
 import org.opensearch.timeseries.constant.CommonMessages;
 import org.opensearch.timeseries.util.ParseUtils;
 import org.opensearch.timeseries.util.PluginClient;
+import org.opensearch.timeseries.util.PluginIndexSearchCheck;
 import org.opensearch.transport.client.Client;
 
 /**
@@ -52,8 +58,87 @@ public class SearchHandler {
     }
 
     /**
+     * Runs a search whose source the caller supplied. A search on indices that this plugin does not own runs as the
+     * caller, so the caller's own index permissions apply. A search on this plugin's own indices runs as before, after
+     * its source passes {@link PluginIndexSearchCheck}. A search on both is refused.
+     *
+     * @param request        search request from the caller
+     * @param resourceType   resource type that the request searches
+     * @param actionListener action listener
+     */
+    public void searchCallerSource(SearchRequest request, String resourceType, ActionListener<SearchResponse> actionListener) {
+        searchCallerSource(request, resourceType, actionListener, false);
+    }
+
+    /**
+     * Runs a search whose source the caller supplied, on this plugin's own indices together with indices that the caller
+     * was already checked to be able to read. The source must pass {@link PluginIndexSearchCheck}.
+     *
+     * @param request        search request from the caller
+     * @param resourceType   resource type that the request searches
+     * @param actionListener action listener
+     */
+    public void searchCallerSourceWithReadableIndices(
+        SearchRequest request,
+        String resourceType,
+        ActionListener<SearchResponse> actionListener
+    ) {
+        searchCallerSource(request, resourceType, actionListener, true);
+    }
+
+    private void searchCallerSource(
+        SearchRequest request,
+        String resourceType,
+        ActionListener<SearchResponse> actionListener,
+        boolean otherIndicesAreReadable
+    ) {
+        String[] indices = request.indices();
+        long pluginIndices = Arrays.stream(indices).filter(SearchHandler::isPluginIndex).count();
+        if (pluginIndices == 0) {
+            ActionListener<SearchResponse> listener = wrapRestActionListener(actionListener, CommonMessages.FAIL_TO_SEARCH);
+            try {
+                validateRole(request, ParseUtils.getUserContext(client), listener);
+            } catch (Exception e) {
+                logger.error(e);
+                listener.onFailure(e);
+            }
+            return;
+        }
+        if (pluginIndices < indices.length && otherIndicesAreReadable == false) {
+            actionListener.onFailure(new IllegalArgumentException("A search cannot include both plugin indices and other indices"));
+            return;
+        }
+        Optional<String> refused = PluginIndexSearchCheck.refusedPart(request.source());
+        if (refused.isPresent()) {
+            actionListener
+                .onFailure(
+                    new IllegalArgumentException(
+                        "This search does not accept "
+                            + refused.get()
+                            + ". It accepts the source fields "
+                            + PluginIndexSearchCheck.ACCEPTED_FIELDS_TEXT
+                            + ", with core queries and aggregations that read no other documents"
+                    )
+                );
+            return;
+        }
+        search(request, resourceType, actionListener);
+    }
+
+    /**
+     * Tells whether an index name or pattern is one of the system indices that this plugin registers.
+     *
+     * @param index index name or pattern from a search request
+     * @return true when a registered system index pattern matches it
+     */
+    static boolean isPluginIndex(String index) {
+        return TimeSeriesAnalyticsPlugin.SYSTEM_INDICES.keySet().stream().anyMatch(pattern -> Regex.simpleMatch(pattern, index));
+    }
+
+    /**
      * Validate user role, add backend role filter if filter enabled
-     * and execute search.
+     * and execute search. Use it for a source that this plugin builds; use
+     * {@link #searchCallerSource} for a source that the caller supplies.
      *
      * @param request        search request
      * @param resourceType

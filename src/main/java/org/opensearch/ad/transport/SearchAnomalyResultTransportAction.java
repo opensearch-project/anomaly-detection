@@ -16,6 +16,7 @@ import static org.opensearch.ad.indices.ADIndexManagement.ALL_AD_RESULTS_INDEX_P
 import static org.opensearch.ad.settings.AnomalyDetectorSettings.MAX_DETECTOR_UPPER_LIMIT;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -142,7 +143,7 @@ public class SearchAnomalyResultTransportAction extends HandledTransportAction<S
         List<StringTerms.Bucket> buckets = resultIndicesAgg.getBuckets();
         Set<String> resultIndicesOfDetector = new HashSet<>();
         if (buckets == null) {
-            searchHandler.search(request, ADCommonName.AD_RESOURCE_TYPE, listener);
+            searchDefaultResultIndex(request, listener);
             return;
         }
         buckets.stream().forEach(b -> resultIndicesOfDetector.add(b.getKeyAsString()));
@@ -153,9 +154,21 @@ public class SearchAnomalyResultTransportAction extends HandledTransportAction<S
         }
         if (targetIndices.size() == 0) {
             // No custom result indices used by detectors, just search default result index
-            searchHandler.search(request, ADCommonName.AD_RESOURCE_TYPE, listener);
+            searchDefaultResultIndex(request, listener);
             return;
         }
+    }
+
+    /**
+     * Searches the default result index when no custom result index is used. The request still names the custom result
+     * index that the caller passed, which is not checked to be readable here, so only the default result index is kept.
+     * A request for the custom result index only keeps its indices and runs as the caller.
+     */
+    private void searchDefaultResultIndex(SearchRequest request, ActionListener<SearchResponse> listener) {
+        if (request.indices() != null && Arrays.asList(request.indices()).contains(ALL_AD_RESULTS_INDEX_PATTERN)) {
+            request.indices(ALL_AD_RESULTS_INDEX_PATTERN);
+        }
+        searchHandler.searchCallerSource(request, ADCommonName.AD_RESOURCE_TYPE, listener);
     }
 
     @VisibleForTesting
@@ -215,7 +228,8 @@ public class SearchAnomalyResultTransportAction extends HandledTransportAction<S
             return;
         }
         request.indices(readableIndices.toArray(new String[0]));
-        searchHandler.search(request, ADCommonName.AD_RESOURCE_TYPE, listener);
+        // The multi search above ran as the caller, so the caller can read every custom result index left here.
+        searchHandler.searchCallerSourceWithReadableIndices(request, ADCommonName.AD_RESOURCE_TYPE, listener);
     }
 
     @VisibleForTesting
@@ -271,7 +285,7 @@ public class SearchAnomalyResultTransportAction extends HandledTransportAction<S
             // onlyQueryCustomResultIndex is false in this branch
             // Search only default result index
             request.indices(ALL_AD_RESULTS_INDEX_PATTERN);
-            searchHandler.search(request, ADCommonName.AD_RESOURCE_TYPE, listener);
+            searchHandler.searchCallerSource(request, ADCommonName.AD_RESOURCE_TYPE, listener);
             return;
         }
 

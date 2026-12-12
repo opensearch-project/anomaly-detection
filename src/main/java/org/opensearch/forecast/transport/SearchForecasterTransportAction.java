@@ -37,6 +37,6 @@ public class SearchForecasterTransportAction extends HandledTransportAction<Sear
 
     @Override
     protected void doExecute(Task task, SearchRequest request, ActionListener<SearchResponse> listener) {
-        searchHandler.search(request, ForecastCommonName.FORECAST_RESOURCE_TYPE, listener);
+        searchHandler.searchCallerSource(request, ForecastCommonName.FORECAST_RESOURCE_TYPE, listener);
     }
 }
