@@ -15,6 +15,7 @@ import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.HandledTransportAction;
+import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.ad.constant.ADCommonName;
 import org.opensearch.ad.transport.handler.ADSearchHandler;
 import org.opensearch.common.inject.Inject;
@@ -33,6 +34,11 @@ public class SearchADTasksTransportAction extends HandledTransportAction<SearchR
 
     @Override
     protected void doExecute(Task task, SearchRequest request, ActionListener<SearchResponse> listener) {
+        if (request.indices() == null || request.indices().length == 0) {
+            // A request without indices, such as one from the node client, searches this action's own index and
+            // returns no hits when that index does not exist.
+            request.indices(ADCommonName.DETECTION_STATE_INDEX).indicesOptions(IndicesOptions.lenientExpandOpen());
+        }
         searchHandler.searchCallerSource(request, ADCommonName.AD_RESOURCE_TYPE, listener);
     }
 }

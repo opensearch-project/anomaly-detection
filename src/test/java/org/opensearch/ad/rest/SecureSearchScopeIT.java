@@ -71,7 +71,7 @@ public class SecureSearchScopeIT extends AnomalyDetectorRestTestCase {
                 TestHelpers
                     .toHttpEntity(
                         "{\"cluster_permissions\":[\"cluster:admin/opendistro/ad/*\",\"cluster:admin/plugin/forecast/*\"],"
-                            + "\"index_permissions\":[{\"index_patterns\":[\".opendistro-anomaly-*\",\".opensearch-forecast*\"],"
+                            + "\"index_permissions\":[{\"index_patterns\":[\".opendistro-anomaly-*\",\".opensearch-forecast*\",\"opensearch-forecast-result*\"],"
                             + "\"allowed_actions\":[\"indices:data/read*\",\"indices:admin/mappings/get\",\"indices_monitor\"]},"
                             + "{\"index_patterns\":[\""
                             + RESULT_PREFIX
@@ -194,8 +194,20 @@ public class SecureSearchScopeIT extends AnomalyDetectorRestTestCase {
      * A search of only custom result indices runs as the caller, so document level security, field level security and
      * field masking on those indices apply to it.
      */
-    @SuppressWarnings("unchecked")
     public void testACustomResultIndexSearchAppliesTheCallerSecurity() throws Exception {
+        assertCustomResultSearchAppliesTheCallerSecurity(true);
+    }
+
+    /**
+     * A search of the default and the custom result indices searches the custom result indices as the caller and merges
+     * the results, so the same security applies.
+     */
+    public void testADefaultAndCustomResultIndexSearchAppliesTheCallerSecurity() throws Exception {
+        assertCustomResultSearchAppliesTheCallerSecurity(false);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void assertCustomResultSearchAppliesTheCallerSecurity(boolean onlyCustom) throws Exception {
         // With resource sharing the caller cannot see the detector that names the custom result index.
         assumeFalse("covers the deployment without resource sharing", isResourceSharingFeatureEnabled());
         String resultIndex = RESULT_PREFIX + System.nanoTime();
@@ -229,7 +241,7 @@ public class SecureSearchScopeIT extends AnomalyDetectorRestTestCase {
                 callerClient,
                 "POST",
                 TimeSeriesAnalyticsPlugin.AD_BASE_DETECTORS_URI + "/results/_search/" + resultIndex,
-                ImmutableMap.of("only_query_custom_result_index", "true"),
+                ImmutableMap.of("only_query_custom_result_index", String.valueOf(onlyCustom)),
                 "{\"query\":{\"match_all\":{}}}",
                 null
             );
@@ -241,6 +253,79 @@ public class SecureSearchScopeIT extends AnomalyDetectorRestTestCase {
         assertFalse(source.toString(), source.containsKey("error"));
         assertNotNull(source.get("model_id"));
         assertNotEquals("m-visible", source.get("model_id"));
+    }
+
+    /** The top forecast search holds the caller's filter query, so it runs as the caller. */
+    public void testATopForecastFilterQueryRunsAsTheCaller() throws IOException {
+        assumeFalse("covers the deployment without resource sharing", isResourceSharingFeatureEnabled());
+        String forecastSource = "search-scope-forecast-" + System.nanoTime();
+        put(
+            "/" + forecastSource,
+            "{\"mappings\":{\"properties\":{\"timestamp\":{\"type\":\"date\"},\"value\":{\"type\":\"double\"},"
+                + "\"host\":{\"type\":\"keyword\"}}}}"
+        );
+        StringBuilder bulk = new StringBuilder();
+        long now = System.currentTimeMillis();
+        for (int i = 0; i < 60; i++) {
+            bulk
+                .append("{\"index\":{}}\n")
+                .append(String.format(Locale.ROOT, "{\"timestamp\":%d,\"value\":%d,\"host\":\"h%d\"}\n", now - i * 600_000L, i % 7, i % 2));
+        }
+        TestHelpers
+            .makeRequest(
+                client(),
+                "POST",
+                "/" + forecastSource + "/_bulk?refresh=true",
+                ImmutableMap.of(),
+                TestHelpers.toHttpEntity(bulk.toString()),
+                null
+            );
+        String forecaster = String
+            .format(
+                Locale.ROOT,
+                "{\"name\":\"search-scope-%d\",\"time_field\":\"timestamp\",\"indices\":[\"%s\"],"
+                    + "\"feature_attributes\":[{\"feature_name\":\"max_value\",\"feature_enabled\":true,"
+                    + "\"aggregation_query\":{\"max_value\":{\"max\":{\"field\":\"value\"}}}}],"
+                    + "\"window_delay\":{\"period\":{\"interval\":1,\"unit\":\"MINUTES\"}},"
+                    + "\"forecast_interval\":{\"period\":{\"interval\":10,\"unit\":\"MINUTES\"}},"
+                    + "\"horizon\":24,\"category_field\":[\"host\"]}",
+                System.nanoTime(),
+                forecastSource
+            );
+        Response created = TestHelpers
+            .makeRequest(
+                client(),
+                "POST",
+                TimeSeriesAnalyticsPlugin.FORECAST_FORECASTERS_URI + "?refresh=true",
+                ImmutableMap.of(),
+                TestHelpers.toHttpEntity(forecaster),
+                null
+            );
+        String forecasterId = (String) entityAsMap(created).get("_id");
+        assertNotNull(forecasterId);
+        // A forecast result index makes the search reach a shard.
+        put(
+            "/opensearch-forecast-results-scope-" + System.nanoTime() + "/_doc/1?refresh=true",
+            "{\"forecaster_id\":\"" + forecasterId + "\",\"forecast_value\":1,\"data_end_time\":" + now + "}"
+        );
+
+        String top = String
+            .format(
+                Locale.ROOT,
+                "{\"size\":3,\"forecast_from\":%d,\"filter_by\":\"CUSTOM_QUERY\",\"filter_query\":{\"terms\":{\"forecaster_id\":"
+                    + "{\"index\":\"%s\",\"id\":\"1\",\"path\":\"ids\"}}},\"subaggregations\":[{\"aggregation_query\":"
+                    + "{\"forecast_value_max\":{\"max\":{\"field\":\"forecast_value\"}}},\"order\":\"DESC\"}],\"run_once\":false}",
+                now,
+                otherIndex
+            );
+        String path = String
+            .format(Locale.ROOT, "%s/%s/results/_topForecasts", TimeSeriesAnalyticsPlugin.FORECAST_FORECASTERS_URI, forecasterId);
+        ResponseException e = expectThrows(
+            ResponseException.class,
+            () -> TestHelpers.makeRequest(callerClient, "POST", path, ImmutableMap.of(), TestHelpers.toHttpEntity(top), null)
+        );
+        assertEquals(e.getMessage(), RestStatus.FORBIDDEN.getStatus(), e.getResponse().getStatusLine().getStatusCode());
+        assertTrue(e.getMessage(), e.getMessage().contains("no permissions"));
     }
 
     private void put(String path, String body) throws IOException {

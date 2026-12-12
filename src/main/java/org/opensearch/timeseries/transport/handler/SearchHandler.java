@@ -14,15 +14,17 @@ package org.opensearch.timeseries.transport.handler;
 import static org.opensearch.timeseries.util.ParseUtils.isAdmin;
 import static org.opensearch.timeseries.util.RestHandlerUtils.wrapRestActionListener;
 
-import java.util.Arrays;
 import java.util.Optional;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
+import org.opensearch.action.support.ContextPreservingActionListener;
+import org.opensearch.action.support.IndicesOptions;
+import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.service.ClusterService;
-import org.opensearch.common.regex.Regex;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
@@ -33,6 +35,7 @@ import org.opensearch.timeseries.constant.CommonMessages;
 import org.opensearch.timeseries.util.ParseUtils;
 import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.timeseries.util.PluginIndexSearchCheck;
+import org.opensearch.timeseries.util.PluginIndices;
 import org.opensearch.transport.client.Client;
 
 /**
@@ -42,7 +45,9 @@ public class SearchHandler {
     private final Logger logger = LogManager.getLogger(SearchHandler.class);
     private final Client client;
     private final PluginClient pluginClient;
+    private final ClusterService clusterService;
     private volatile Boolean filterEnabled;
+    private IndexNameExpressionResolver indexNameExpressionResolver;
 
     public SearchHandler(
         Settings settings,
@@ -53,48 +58,34 @@ public class SearchHandler {
     ) {
         this.client = client;
         this.pluginClient = pluginClient;
+        this.clusterService = clusterService;
         filterEnabled = filterByBackendRoleSetting.get(settings);
         clusterService.getClusterSettings().addSettingsUpdateConsumer(filterByBackendRoleSetting, it -> filterEnabled = it);
     }
 
     /**
-     * Runs a search whose source the caller supplied. A search on indices that this plugin does not own runs as the
-     * caller, so the caller's own index permissions apply. A search on this plugin's own indices runs as before, after
-     * its source passes {@link PluginIndexSearchCheck}. A search on both is refused.
+     * Runs a search whose source the caller supplied, chosen by the concrete indices that the request reads. A search
+     * that reads no system index of this plugin runs as the caller, so the caller's index permissions, document level
+     * security, field level security and field masking apply. A search that reads only system indices of this plugin
+     * runs through {@link #search} on the resolved indices, after its source passes {@link PluginIndexSearchCheck} and
+     * the request sets no search pipeline, scroll, routing or preference. A search that reads both is refused.
+     * The caller is the user in the current thread context, so a callback must restore that context first.
      *
      * @param request        search request from the caller
      * @param resourceType   resource type that the request searches
      * @param actionListener action listener
      */
     public void searchCallerSource(SearchRequest request, String resourceType, ActionListener<SearchResponse> actionListener) {
-        searchCallerSource(request, resourceType, actionListener, false);
-    }
-
-    /**
-     * Runs a search whose source the caller supplied, on this plugin's own indices together with indices that the caller
-     * was already checked to be able to read. The source must pass {@link PluginIndexSearchCheck}.
-     *
-     * @param request        search request from the caller
-     * @param resourceType   resource type that the request searches
-     * @param actionListener action listener
-     */
-    public void searchCallerSourceWithReadableIndices(
-        SearchRequest request,
-        String resourceType,
-        ActionListener<SearchResponse> actionListener
-    ) {
-        searchCallerSource(request, resourceType, actionListener, true);
-    }
-
-    private void searchCallerSource(
-        SearchRequest request,
-        String resourceType,
-        ActionListener<SearchResponse> actionListener,
-        boolean otherIndicesAreReadable
-    ) {
-        String[] indices = request.indices();
-        long pluginIndices = Arrays.stream(indices).filter(SearchHandler::isPluginIndex).count();
-        if (pluginIndices == 0) {
+        ClusterState state = clusterService.state();
+        PluginIndices.Scope scope;
+        try {
+            scope = PluginIndices
+                .scope(state, indexNameExpressionResolver(), request.indices(), TimeSeriesAnalyticsPlugin.SYSTEM_INDICES.keySet());
+        } catch (RuntimeException e) {
+            actionListener.onFailure(e);
+            return;
+        }
+        if (scope == PluginIndices.Scope.OTHER) {
             ActionListener<SearchResponse> listener = wrapRestActionListener(actionListener, CommonMessages.FAIL_TO_SEARCH);
             try {
                 validateRole(request, ParseUtils.getUserContext(client), listener);
@@ -104,35 +95,60 @@ public class SearchHandler {
             }
             return;
         }
-        if (pluginIndices < indices.length && otherIndicesAreReadable == false) {
-            actionListener.onFailure(new IllegalArgumentException("A search cannot include both plugin indices and other indices"));
+        if (scope == PluginIndices.Scope.MIXED) {
+            actionListener.onFailure(new IllegalArgumentException("A search cannot read both plugin indices and other indices"));
             return;
         }
-        Optional<String> refused = PluginIndexSearchCheck.refusedPart(request.source());
+        Optional<String> refused = refusedRequestPart(request).or(() -> PluginIndexSearchCheck.refusedPart(request.source()));
         if (refused.isPresent()) {
             actionListener
                 .onFailure(
                     new IllegalArgumentException(
-                        "This search does not accept "
+                        "The search part ["
                             + refused.get()
-                            + ". It accepts the source fields "
+                            + "] is not accepted on plugin indices. Accepted source fields: "
                             + PluginIndexSearchCheck.ACCEPTED_FIELDS_TEXT
-                            + ", with core queries and aggregations that read no other documents"
                     )
                 );
             return;
         }
+        String[] concrete = PluginIndices.openIndices(state, indexNameExpressionResolver(), request.indices());
+        if (concrete.length > 0) {
+            // Search the indices that were checked, not names that can resolve differently later.
+            request.indices(concrete);
+        }
+        // Only the handling of a missing index comes from the request; wildcards expand to open indices only.
+        IndicesOptions options = request.indicesOptions();
+        request
+            .indicesOptions(
+                IndicesOptions
+                    .fromOptions(options.ignoreUnavailable(), options.allowNoIndices(), true, false, SearchRequest.DEFAULT_INDICES_OPTIONS)
+            );
         search(request, resourceType, actionListener);
     }
 
-    /**
-     * Tells whether an index name or pattern is one of the system indices that this plugin registers.
-     *
-     * @param index index name or pattern from a search request
-     * @return true when a registered system index pattern matches it
-     */
-    static boolean isPluginIndex(String index) {
-        return TimeSeriesAnalyticsPlugin.SYSTEM_INDICES.keySet().stream().anyMatch(pattern -> Regex.simpleMatch(pattern, index));
+    /** Names the first request-level option that a search on plugin indices does not take from the caller. */
+    private static Optional<String> refusedRequestPart(SearchRequest request) {
+        if (request.pipeline() != null) {
+            return Optional.of("search_pipeline");
+        }
+        if (request.scroll() != null) {
+            return Optional.of("scroll");
+        }
+        if (request.routing() != null) {
+            return Optional.of("routing");
+        }
+        if (request.preference() != null) {
+            return Optional.of("preference");
+        }
+        return Optional.empty();
+    }
+
+    private IndexNameExpressionResolver indexNameExpressionResolver() {
+        if (indexNameExpressionResolver == null) {
+            indexNameExpressionResolver = new IndexNameExpressionResolver(client.threadPool().getThreadContext());
+        }
+        return indexNameExpressionResolver;
     }
 
     /**
@@ -151,13 +167,18 @@ public class SearchHandler {
         try {
             if (pluginClient != null && shouldUseResourceAuthz) {
                 // request will be auto-filtered in security plugin
-                pluginClient.search(request, actionListener);
+                pluginClient.search(request, listener);
             } else {
                 // The target can be a caller-owned custom result index, which the plugin does not
                 // register as a system index and so cannot reach as its own subject. Access is
                 // narrowed by the backend role filter that validateRole adds to the query.
-                try (ThreadContext.StoredContext context = client.threadPool().getThreadContext().stashContext()) {
-                    validateRole(request, user, listener);
+                ThreadContext threadContext = client.threadPool().getThreadContext();
+                ActionListener<SearchResponse> restoring = new ContextPreservingActionListener<>(
+                    threadContext.newRestorableContext(false),
+                    listener
+                );
+                try (ThreadContext.StoredContext context = threadContext.stashContext()) {
+                    validateRole(request, user, restoring);
                 }
             }
         } catch (Exception e) {

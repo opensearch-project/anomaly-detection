@@ -12,6 +12,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.common.xcontent.XContentHelper;
@@ -20,6 +22,7 @@ import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.core.xcontent.ToXContent;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.index.query.BoolQueryBuilder;
+import org.opensearch.index.query.BoostingQueryBuilder;
 import org.opensearch.index.query.ConstantScoreQueryBuilder;
 import org.opensearch.index.query.DisMaxQueryBuilder;
 import org.opensearch.index.query.ExistsQueryBuilder;
@@ -35,14 +38,12 @@ import org.opensearch.index.query.PrefixQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryStringQueryBuilder;
 import org.opensearch.index.query.RangeQueryBuilder;
-import org.opensearch.index.query.RegexpQueryBuilder;
 import org.opensearch.index.query.SimpleQueryStringBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.index.query.TermsQueryBuilder;
 import org.opensearch.index.query.WildcardQueryBuilder;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.PipelineAggregationBuilder;
-import org.opensearch.search.aggregations.bucket.composite.CompositeAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.filter.FilterAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.filter.FiltersAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.filter.FiltersAggregator;
@@ -62,27 +63,36 @@ import org.opensearch.search.aggregations.metrics.SumAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.TopHitsAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.ValueCountAggregationBuilder;
 import org.opensearch.search.aggregations.pipeline.BucketSortPipelineAggregationBuilder;
+import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
+import org.opensearch.search.collapse.CollapseBuilder;
 import org.opensearch.search.sort.FieldSortBuilder;
 import org.opensearch.search.sort.ScoreSortBuilder;
 import org.opensearch.search.sort.SortBuilder;
 
 /**
- * Accepts only the parts of a search source that the search APIs of this plugin need on its own system indices, and
- * names the first part it refuses. Those searches run with the plugin's permissions, so an allowlist keeps queries
- * that read other documents, plugin queries and search pipelines from running with them.
+ * Checks a search source that a caller supplies before it runs on this plugin's own system indices, and names the first
+ * part it refuses.
+ * <p>
+ * The check accepts only reviewed parts. Top-level keys are either walked ({@link #WALKED_KEYS}) or hold no query,
+ * script or pipeline ({@link #INERT_KEYS}); every other key is refused. Queries and aggregations are matched by exact
+ * class, so a subclass that another plugin registers is refused. The check walks {@code bool}, {@code constant_score},
+ * {@code dis_max}, {@code boosting} and {@code nested} queries, the filters of {@code filter} and {@code filters}
+ * aggregations, sub-aggregations, sorts and {@code top_hits}. A terms lookup, inner hits, a script, a highlighter and
+ * every query type outside the reviewed set, such as {@code wrapper}, {@code template} and {@code percolate}, are refused.
+ * <p>
+ * The check covers the source only. Request-level options are checked by the caller of this class.
  */
 public final class PluginIndexSearchCheck {
 
-    /** Top-level source fields that are accepted, as the source writes them. */
-    static final Set<String> ACCEPTED_FIELDS = Set
+    /** Top-level keys whose parts the check walks. */
+    static final Set<String> WALKED_KEYS = Set.of("query", "post_filter", "sort", "aggregations", "collapse");
+
+    /** Top-level keys that hold no query, script or pipeline. */
+    static final Set<String> INERT_KEYS = Set
         .of(
-            "query",
-            "post_filter",
             "from",
             "size",
-            "sort",
-            "search_after",
             "_source",
             "docvalue_fields",
             "stored_fields",
@@ -94,11 +104,15 @@ public final class PluginIndexSearchCheck {
             "explain",
             "version",
             "seq_no_primary_term",
-            "aggregations",
-            "collapse"
+            "search_after"
         );
 
-    /** Queries without child queries. Matched by exact class, so a subclass from another plugin is not accepted. */
+    /** Top-level keys that are accepted, as the source writes them. */
+    static final Set<String> ACCEPTED_FIELDS = Stream
+        .concat(WALKED_KEYS.stream(), INERT_KEYS.stream())
+        .collect(Collectors.toUnmodifiableSet());
+
+    /** Queries without child queries. A terms query is accepted only without a lookup. */
     private static final Set<Class<? extends QueryBuilder>> LEAF_QUERIES = Set
         .of(
             MatchAllQueryBuilder.class,
@@ -108,17 +122,17 @@ public final class PluginIndexSearchCheck {
             MatchPhrasePrefixQueryBuilder.class,
             MultiMatchQueryBuilder.class,
             TermQueryBuilder.class,
+            TermsQueryBuilder.class,
             RangeQueryBuilder.class,
             ExistsQueryBuilder.class,
             IdsQueryBuilder.class,
             PrefixQueryBuilder.class,
             WildcardQueryBuilder.class,
-            RegexpQueryBuilder.class,
             QueryStringQueryBuilder.class,
             SimpleQueryStringBuilder.class
         );
 
-    /** Aggregations that carry no query. Matched by exact class. */
+    /** Aggregations that carry no query. Those with a values source are accepted only without a script. */
     private static final Set<Class<? extends AggregationBuilder>> PLAIN_AGGREGATIONS = Set
         .of(
             TermsAggregationBuilder.class,
@@ -126,7 +140,6 @@ public final class PluginIndexSearchCheck {
             HistogramAggregationBuilder.class,
             RangeAggregationBuilder.class,
             DateRangeAggregationBuilder.class,
-            CompositeAggregationBuilder.class,
             NestedAggregationBuilder.class,
             ReverseNestedAggregationBuilder.class,
             MaxAggregationBuilder.class,
@@ -153,23 +166,19 @@ public final class PluginIndexSearchCheck {
         if (source == null) {
             return Optional.empty();
         }
-        Optional<String> refused = refusedField(source);
-        if (refused.isEmpty()) {
-            refused = refusedSorts(source.sorts());
-        }
-        if (refused.isEmpty() && source.query() != null) {
-            refused = refusedQuery(source.query());
-        }
-        if (refused.isEmpty() && source.postFilter() != null) {
-            refused = refusedQuery(source.postFilter());
-        }
-        if (refused.isEmpty() && source.aggregations() != null) {
-            refused = refusedAggregations(
-                source.aggregations().getAggregatorFactories(),
-                source.aggregations().getPipelineAggregatorFactories()
+        return refusedField(source)
+            .or(() -> refusedSorts(source.sorts()))
+            .or(() -> source.query() == null ? Optional.empty() : refusedQuery(source.query()))
+            .or(() -> source.postFilter() == null ? Optional.empty() : refusedQuery(source.postFilter()))
+            .or(() -> refusedCollapse(source.collapse()))
+            .or(
+                () -> source.aggregations() == null
+                    ? Optional.empty()
+                    : refusedAggregations(
+                        source.aggregations().getAggregatorFactories(),
+                        source.aggregations().getPipelineAggregatorFactories()
+                    )
             );
-        }
-        return refused;
     }
 
     /**
@@ -189,6 +198,13 @@ public final class PluginIndexSearchCheck {
             .filter(field -> ACCEPTED_FIELDS.contains(field) == false)
             .findFirst()
             .map(field -> "source field [" + field + "]");
+    }
+
+    private static Optional<String> refusedCollapse(CollapseBuilder collapse) {
+        // Inner hits carry their own sorts, highlighters, script fields and collapse.
+        return collapse == null || collapse.getInnerHits() == null || collapse.getInnerHits().isEmpty()
+            ? Optional.empty()
+            : Optional.of("collapse with inner_hits");
     }
 
     private static Optional<String> refusedSorts(List<SortBuilder<?>> sorts) {
@@ -218,38 +234,36 @@ public final class PluginIndexSearchCheck {
 
     private static Optional<String> refusedQuery(QueryBuilder query) {
         Class<?> type = query.getClass();
-        if (LEAF_QUERIES.contains(type)) {
-            return Optional.empty();
-        }
-        if (type == TermsQueryBuilder.class) {
-            return ((TermsQueryBuilder) query).termsLookup() == null ? Optional.empty() : Optional.of("terms query with a lookup");
-        }
         if (type == BoolQueryBuilder.class) {
             BoolQueryBuilder bool = (BoolQueryBuilder) query;
-            return firstRefusedQuery(List.of(bool.must(), bool.should(), bool.mustNot(), bool.filter()));
+            return firstRefused(Stream.of(bool.must(), bool.should(), bool.mustNot(), bool.filter()).flatMap(Collection::stream));
         }
         if (type == ConstantScoreQueryBuilder.class) {
             return refusedQuery(((ConstantScoreQueryBuilder) query).innerQuery());
         }
         if (type == DisMaxQueryBuilder.class) {
-            return firstRefusedQuery(List.of(((DisMaxQueryBuilder) query).innerQueries()));
+            return firstRefused(((DisMaxQueryBuilder) query).innerQueries().stream());
+        }
+        if (type == BoostingQueryBuilder.class) {
+            BoostingQueryBuilder boosting = (BoostingQueryBuilder) query;
+            return firstRefused(Stream.of(boosting.positiveQuery(), boosting.negativeQuery()));
         }
         if (type == NestedQueryBuilder.class) {
-            return refusedQuery(((NestedQueryBuilder) query).query());
+            NestedQueryBuilder nested = (NestedQueryBuilder) query;
+            return nested.innerHit() == null ? refusedQuery(nested.query()) : Optional.of("nested query with inner_hits");
         }
-        return Optional.of("query [" + query.getName() + "]");
-    }
-
-    private static Optional<String> firstRefusedQuery(List<List<QueryBuilder>> clauseLists) {
-        for (List<QueryBuilder> clauses : clauseLists) {
-            for (QueryBuilder clause : clauses) {
-                Optional<String> refused = refusedQuery(clause);
-                if (refused.isPresent()) {
-                    return refused;
-                }
-            }
+        if (LEAF_QUERIES.contains(type) == false) {
+            return Optional.of("query [" + query.getName() + "]");
+        }
+        if (type == TermsQueryBuilder.class && ((TermsQueryBuilder) query).termsLookup() != null) {
+            return Optional.of("terms query with a lookup");
         }
         return Optional.empty();
+    }
+
+    /** Checks the queries in order and stops at the first refusal. */
+    private static Optional<String> firstRefused(Stream<QueryBuilder> queries) {
+        return queries.map(PluginIndexSearchCheck::refusedQuery).flatMap(Optional::stream).findFirst();
     }
 
     private static Optional<String> refusedAggregations(
@@ -258,14 +272,12 @@ public final class PluginIndexSearchCheck {
     ) {
         for (PipelineAggregationBuilder pipeline : pipelineAggregations) {
             if (pipeline.getClass() != BucketSortPipelineAggregationBuilder.class) {
-                return Optional.of("aggregation [" + pipeline.getType() + "]");
+                return Optional.of("pipeline aggregation [" + pipeline.getType() + "]");
             }
         }
         for (AggregationBuilder aggregation : aggregations) {
-            Optional<String> refused = refusedAggregation(aggregation);
-            if (refused.isEmpty()) {
-                refused = refusedAggregations(aggregation.getSubAggregations(), aggregation.getPipelineAggregations());
-            }
+            Optional<String> refused = refusedAggregation(aggregation)
+                .or(() -> refusedAggregations(aggregation.getSubAggregations(), aggregation.getPipelineAggregations()));
             if (refused.isPresent()) {
                 return refused;
             }
@@ -276,24 +288,25 @@ public final class PluginIndexSearchCheck {
     private static Optional<String> refusedAggregation(AggregationBuilder aggregation) {
         Class<?> type = aggregation.getClass();
         if (PLAIN_AGGREGATIONS.contains(type)) {
-            return Optional.empty();
+            return aggregation instanceof ValuesSourceAggregationBuilder<?> valuesSource && valuesSource.script() != null
+                ? Optional.of("script in aggregation [" + aggregation.getType() + "]")
+                : Optional.empty();
         }
         if (type == FilterAggregationBuilder.class) {
             return refusedQuery(((FilterAggregationBuilder) aggregation).getFilter());
         }
         if (type == FiltersAggregationBuilder.class) {
-            for (FiltersAggregator.KeyedFilter filter : ((FiltersAggregationBuilder) aggregation).filters()) {
-                Optional<String> refused = refusedQuery(filter.filter());
-                if (refused.isPresent()) {
-                    return refused;
-                }
-            }
-            return Optional.empty();
+            return firstRefused(((FiltersAggregationBuilder) aggregation).filters().stream().map(FiltersAggregator.KeyedFilter::filter));
         }
         if (type == TopHitsAggregationBuilder.class) {
             TopHitsAggregationBuilder topHits = (TopHitsAggregationBuilder) aggregation;
-            // A highlighter can carry its own query.
-            return topHits.highlighter() == null ? refusedSorts(topHits.sorts()) : Optional.of("top_hits with a highlighter");
+            if (topHits.highlighter() != null) {
+                return Optional.of("top_hits with a highlighter");
+            }
+            if (topHits.scriptFields() != null && topHits.scriptFields().isEmpty() == false) {
+                return Optional.of("top_hits with script_fields");
+            }
+            return refusedSorts(topHits.sorts());
         }
         return Optional.of("aggregation [" + aggregation.getType() + "]");
     }
