@@ -30,6 +30,7 @@ import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.AliasMetadata;
 import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.ClusterSettings;
@@ -268,6 +269,16 @@ public class SearchHandlerRoutingTests extends OpenSearchTestCase {
         verify(client, never()).search(any(), any());
     }
 
+    /** A REST request sets the header that turns off system index access; resolving its indices adds no warning. */
+    public void testResolvingTheIndicesOfARestRequestAddsNoWarning() {
+        threadContext.putHeader(IndexNameExpressionResolver.SYSTEM_INDEX_ACCESS_CONTROL_HEADER_KEY, Boolean.FALSE.toString());
+        search(matchAll(ADCommonName.ANOMALY_RESULT_INDEX_ALIAS));
+        search(matchAll(RESULT_HISTORY));
+        search(matchAll(USER_INDEX));
+        assertEquals(3, searched.size());
+        assertNoDeprecationWarnings();
+    }
+
     public void testPluginIndexPatternsAreTheRegisteredSystemIndices() {
         assertEquals(
             TimeSeriesAnalyticsPlugin.SYSTEM_INDICES.keySet(),
@@ -280,7 +291,7 @@ public class SearchHandlerRoutingTests extends OpenSearchTestCase {
             PluginIndices
                 .scope(
                     clusterState(),
-                    new org.opensearch.cluster.metadata.IndexNameExpressionResolver(threadContext),
+                    new IndexNameExpressionResolver(threadContext),
                     new String[] { RESULT_HISTORY },
                     TimeSeriesAnalyticsPlugin.SYSTEM_INDICES.keySet()
                 )

@@ -104,8 +104,12 @@ public class SearchAnomalyResultTransportAction extends HandledTransportAction<S
 
     @VisibleForTesting
     void calculateCustomResultIndices(Set<String> customResultIndices, String[] indices) {
+        // The plugin resolves the names only to find custom result indices, so the caller gets no system index access warning.
         String[] concreteIndices = indexNameExpressionResolver
-            .concreteIndexNames(clusterService.state(), IndicesOptions.lenientExpandOpen(), indices);
+            .concreteIndexNamesWithSystemIndexAccess(
+                clusterService.state(),
+                new SearchRequest(indices).indicesOptions(IndicesOptions.lenientExpandOpen())
+            );
         // If concreteIndices is null or empty, don't throw exception. Detector list page will search both
         // default and custom result indices to get anomaly of last 24 hours. If throw exception, detector
         // list page will throw error and won't show any detector.

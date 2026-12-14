@@ -8,6 +8,7 @@ package org.opensearch.timeseries.util;
 import java.util.Arrays;
 import java.util.Collection;
 
+import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.IndexMetadata;
@@ -93,7 +94,8 @@ public final class PluginIndices {
         IndicesOptions options
     ) {
         String[] names = expressions == null || expressions.length == 0 ? new String[] { Metadata.ALL } : expressions;
-        return resolver.concreteIndexNames(state, options, true, names);
+        // The plugin resolves the names for its own check, so the caller gets no system index access warning.
+        return resolver.concreteIndexNamesWithSystemIndexAccess(state, new SearchRequest(names).indicesOptions(options));
     }
 
     private static boolean isPluginIndex(ClusterState state, Collection<String> patterns, String index) {

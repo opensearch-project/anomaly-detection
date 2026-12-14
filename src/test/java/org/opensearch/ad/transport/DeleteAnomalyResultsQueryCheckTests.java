@@ -51,6 +51,7 @@ import org.opensearch.transport.client.Client;
 public class DeleteAnomalyResultsQueryCheckTests extends OpenSearchTestCase {
 
     private Client client;
+    private ThreadContext threadContext;
     private DeleteAnomalyResultsTransportAction action;
 
     @Override
@@ -59,7 +60,8 @@ public class DeleteAnomalyResultsQueryCheckTests extends OpenSearchTestCase {
         client = mock(Client.class);
         ThreadPool threadPool = mock(ThreadPool.class);
         when(client.threadPool()).thenReturn(threadPool);
-        when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+        threadContext = new ThreadContext(Settings.EMPTY);
+        when(threadPool.getThreadContext()).thenReturn(threadContext);
         ClusterService clusterService = mock(ClusterService.class);
         when(clusterService.getClusterSettings()).thenReturn(new ClusterSettings(Settings.EMPTY, Set.of(AD_FILTER_BY_BACKEND_ROLES)));
         Metadata metadata = Metadata
@@ -79,7 +81,7 @@ public class DeleteAnomalyResultsQueryCheckTests extends OpenSearchTestCase {
             clusterService,
             client,
             TestHelpers.createPluginClient(client),
-            new IndexNameExpressionResolver(new ThreadContext(Settings.EMPTY))
+            new IndexNameExpressionResolver(threadContext)
         );
     }
 
@@ -140,6 +142,20 @@ public class DeleteAnomalyResultsQueryCheckTests extends OpenSearchTestCase {
             action.doExecute(null, new DeleteByQueryRequest(index).setQuery(QueryBuilders.matchAllQuery()), mock(ActionListener.class));
         }
         verify(client, times(2)).execute(eq(DeleteByQueryAction.INSTANCE), any(), any());
+    }
+
+    /** A REST request sets the header that turns off system index access; resolving its indices adds no warning. */
+    @SuppressWarnings("unchecked")
+    public void testResolvingTheIndicesOfARestRequestAddsNoWarning() {
+        threadContext.putHeader(IndexNameExpressionResolver.SYSTEM_INDEX_ACCESS_CONTROL_HEADER_KEY, Boolean.FALSE.toString());
+        action
+            .doExecute(
+                null,
+                new DeleteByQueryRequest(ADCommonName.ANOMALY_RESULT_INDEX_ALIAS).setQuery(QueryBuilders.matchAllQuery()),
+                mock(ActionListener.class)
+            );
+        verify(client, times(1)).execute(eq(DeleteByQueryAction.INSTANCE), any(), any());
+        assertNoDeprecationWarnings();
     }
 
     @SuppressWarnings("unchecked")

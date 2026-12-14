@@ -30,26 +30,32 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.BytesRef;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
+import org.opensearch.Version;
 import org.opensearch.action.search.MultiSearchResponse;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.ShardSearchFailure;
 import org.opensearch.action.support.ActionFilters;
-import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.ad.HistoricalAnalysisIntegTestCase;
 import org.opensearch.ad.constant.ADCommonName;
 import org.opensearch.ad.settings.AnomalyDetectorSettings;
 import org.opensearch.ad.transport.handler.ADSearchHandler;
+import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.metadata.AliasMetadata;
+import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
+import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.logging.HeaderWarning;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
@@ -154,7 +160,7 @@ public class SearchAnomalyResultActionTests extends HistoricalAnalysisIntegTestC
     public void testSearchAnomalyResult_NullAggregationInSearchResponse() {
         future = mock(PlainActionFuture.class);
         SearchRequest request = new SearchRequest().indices(new String[] { "opensearch-ad-plugin-result-test" });
-        when(indexNameExpressionResolver.concreteIndexNames(clusterState, IndicesOptions.lenientExpandOpen(), request.indices()))
+        when(indexNameExpressionResolver.concreteIndexNamesWithSystemIndexAccess(eq(clusterState), any()))
             .thenReturn(new String[] { "opensearch-ad-plugin-result-test" });
 
         doAnswer(invocation -> {
@@ -239,7 +245,7 @@ public class SearchAnomalyResultActionTests extends HistoricalAnalysisIntegTestC
     public void testSearchAnomalyResult_MultiSearch() {
         future = mock(PlainActionFuture.class);
         SearchRequest request = new SearchRequest().indices(new String[] { "opensearch-ad-plugin-result-test" });
-        when(indexNameExpressionResolver.concreteIndexNames(clusterState, IndicesOptions.lenientExpandOpen(), request.indices()))
+        when(indexNameExpressionResolver.concreteIndexNamesWithSystemIndexAccess(eq(clusterState), any()))
             .thenReturn(new String[] { "opensearch-ad-plugin-result-test" });
 
         searchResponse = mock(SearchResponse.class);
@@ -446,5 +452,58 @@ public class SearchAnomalyResultActionTests extends HistoricalAnalysisIntegTestC
         );
         List<StringTerms.Bucket> stringBuckets = ImmutableList.of(entity1Bucket);
         return stringBuckets;
+    }
+
+    /** A REST request sets the header that turns off system index access; finding custom result indices adds no warning. */
+    @Test
+    public void testFindingCustomResultIndicesOfARestRequestAddsNoWarning() {
+        Settings hidden = Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT).put("index.hidden", true).build();
+        Metadata metadata = Metadata
+            .builder()
+            .put(
+                IndexMetadata
+                    .builder(".opendistro-anomaly-results-history-2026.12.12-1")
+                    .settings(hidden)
+                    .numberOfShards(1)
+                    .numberOfReplicas(0)
+                    .system(true)
+                    .putAlias(AliasMetadata.builder(ADCommonName.ANOMALY_RESULT_INDEX_ALIAS))
+            )
+            .put(
+                IndexMetadata
+                    .builder("opensearch-ad-plugin-result-test")
+                    .settings(Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT))
+                    .numberOfShards(1)
+                    .numberOfReplicas(0)
+            )
+            .build();
+        when(clusterService.state()).thenReturn(ClusterState.builder(new ClusterName("test")).metadata(metadata).build());
+        threadContext.putHeader(IndexNameExpressionResolver.SYSTEM_INDEX_ACCESS_CONTROL_HEADER_KEY, Boolean.FALSE.toString());
+        SearchAnomalyResultTransportAction realResolverAction = new SearchAnomalyResultTransportAction(
+            transportService,
+            actionFilters,
+            searchHandler,
+            clusterService,
+            new IndexNameExpressionResolver(threadContext),
+            client,
+            TestHelpers.createPluginClient(client),
+            mock(SearchService.class)
+        );
+
+        Set<String> customResultIndices = new HashSet<>();
+        // This test case does not check warnings itself, so the context of the request collects them.
+        HeaderWarning.setThreadContext(threadContext);
+        try {
+            realResolverAction
+                .calculateCustomResultIndices(
+                    customResultIndices,
+                    new String[] { ALL_AD_RESULTS_INDEX_PATTERN, "opensearch-ad-plugin-result-*" }
+                );
+        } finally {
+            HeaderWarning.removeThreadContext(threadContext);
+        }
+
+        assertEquals(Set.of("opensearch-ad-plugin-result-test"), customResultIndices);
+        assertNull(threadContext.getResponseHeaders().get("Warning"));
     }
 }
