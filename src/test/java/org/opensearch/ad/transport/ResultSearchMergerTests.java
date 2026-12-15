@@ -14,6 +14,7 @@ import org.apache.lucene.search.TotalHits;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.ShardSearchFailure;
 import org.opensearch.common.util.BigArrays;
+import org.opensearch.script.Script;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
@@ -23,6 +24,8 @@ import org.opensearch.search.aggregations.metrics.InternalMax;
 import org.opensearch.search.aggregations.pipeline.PipelineAggregator.PipelineTree;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.internal.InternalSearchResponse;
+import org.opensearch.search.sort.ScoreSortBuilder;
+import org.opensearch.search.sort.ScriptSortBuilder;
 import org.opensearch.search.sort.SortOrder;
 import org.opensearch.test.OpenSearchTestCase;
 
@@ -44,7 +47,9 @@ public class ResultSearchMergerTests extends OpenSearchTestCase {
         SearchHit hit = new SearchHit(0, id, Collections.emptyMap(), Collections.emptyMap());
         hit.score(score);
         if (sortValues.length > 0) {
-            hit.sortValues(sortValues, new DocValueFormat[] { DocValueFormat.RAW });
+            DocValueFormat[] formats = new DocValueFormat[sortValues.length];
+            Arrays.fill(formats, DocValueFormat.RAW);
+            hit.sortValues(sortValues, formats);
         }
         return hit;
     }
@@ -128,5 +133,47 @@ public class ResultSearchMergerTests extends OpenSearchTestCase {
                 REDUCE
             );
         assertEquals(10d, ((InternalMax) merged.getAggregations().get("latest")).getValue(), 0d);
+    }
+
+    public void testAscendingScoreSortThenFieldSortWithMissingValuesLast() {
+        SearchSourceBuilder source = new SearchSourceBuilder()
+            .sort(new ScoreSortBuilder().order(SortOrder.ASC))
+            .sort("entity", SortOrder.ASC)
+            .size(4);
+        SearchResponse merged = ResultSearchMerger
+            .merge(
+                source,
+                response(null, TotalHits.Relation.EQUAL_TO, hit("a", 2f, 2f, "b"), hit("b", 1f, 1f, "z")),
+                response(null, TotalHits.Relation.EQUAL_TO, hit("c", 2f, 2f, "a"), hit("d", 2f)),
+                REDUCE
+            );
+        assertEquals(List.of("b", "c", "a", "d"), ids(merged));
+    }
+
+    public void testASortThatCannotBeMergedIsRefused() {
+        SearchSourceBuilder source = new SearchSourceBuilder()
+            .sort(new ScriptSortBuilder(new Script("doc['value'].value"), ScriptSortBuilder.ScriptSortType.NUMBER));
+        SearchResponse first = response(null, TotalHits.Relation.EQUAL_TO, hit("a", 1f));
+        SearchResponse second = response(null, TotalHits.Relation.EQUAL_TO, hit("b", 1f));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> ResultSearchMerger.merge(source, first, second, REDUCE)
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("Cannot merge results sorted by"));
+    }
+
+    public void testAnEmptyGroupKeepsTheResponseOfTheOtherGroup() {
+        SearchResponse merged = ResultSearchMerger
+            .merge(
+                null,
+                response(null, TotalHits.Relation.EQUAL_TO, hit("a", 3f), hit("b", 5f)),
+                ResultSearchMerger.emptyResponse(),
+                REDUCE
+            );
+        assertEquals(List.of("b", "a"), ids(merged));
+        assertEquals(2, merged.getHits().getTotalHits().value());
+        assertEquals(5f, merged.getHits().getMaxScore(), 0f);
+        assertEquals(2, merged.getTotalShards());
+        assertNull(merged.getAggregations());
     }
 }
