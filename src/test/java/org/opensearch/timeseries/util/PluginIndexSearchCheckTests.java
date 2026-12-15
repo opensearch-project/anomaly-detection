@@ -441,9 +441,10 @@ public class PluginIndexSearchCheckTests extends OpenSearchTestCase {
                 new Refusal("slice", "source field [slice]", new SearchSourceBuilder().slice(new SliceBuilder(0, 2))),
                 new Refusal("ext", "source field [ext]", new SearchSourceBuilder().ext(List.of(new NamedExt()))),
                 new Refusal("indices_boost", "source field [indices_boost]", new SearchSourceBuilder().indexBoost("a", 2f)),
-                new Refusal("profile", "source field [profile]", new SearchSourceBuilder().profile(true))
+                new Refusal("profile", "source field [profile]", new SearchSourceBuilder().profile(true)),
+                new Refusal("derived", "source field [derived]", new SearchSourceBuilder().derivedField("d", "keyword", script()))
             );
-        assertRefusals(refusals, 11);
+        assertRefusals(refusals, 12);
     }
 
     /**

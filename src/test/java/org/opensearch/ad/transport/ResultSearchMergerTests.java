@@ -9,8 +9,10 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import org.apache.lucene.search.TotalHits;
+import org.apache.lucene.util.BytesRef;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.ShardSearchFailure;
 import org.opensearch.common.util.BigArrays;
@@ -18,8 +20,14 @@ import org.opensearch.script.Script;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
+import org.opensearch.search.aggregations.AggregationBuilders;
+import org.opensearch.search.aggregations.BucketOrder;
 import org.opensearch.search.aggregations.InternalAggregation;
 import org.opensearch.search.aggregations.InternalAggregations;
+import org.opensearch.search.aggregations.PipelineAggregatorBuilders;
+import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval;
+import org.opensearch.search.aggregations.bucket.terms.StringTerms;
+import org.opensearch.search.aggregations.bucket.terms.TermsAggregator;
 import org.opensearch.search.aggregations.metrics.InternalMax;
 import org.opensearch.search.aggregations.pipeline.PipelineAggregator.PipelineTree;
 import org.opensearch.search.builder.SearchSourceBuilder;
@@ -175,5 +183,146 @@ public class ResultSearchMergerTests extends OpenSearchTestCase {
         assertEquals(5f, merged.getHits().getMaxScore(), 0f);
         assertEquals(2, merged.getTotalShards());
         assertNull(merged.getAggregations());
+    }
+
+    public void testAggregationsTheMergeCannotReduceAgainAreRefused() {
+        Map<String, SearchSourceBuilder> refused = Map
+            .of(
+                "pipeline aggregation [page]",
+                new SearchSourceBuilder()
+                    .aggregation(
+                        AggregationBuilders
+                            .terms("by_detector")
+                            .field("detector_id")
+                            .subAggregation(PipelineAggregatorBuilders.bucketSort("page", List.of()).from(1))
+                    ),
+                "pipeline aggregation [best]",
+                new SearchSourceBuilder()
+                    .aggregation(AggregationBuilders.terms("by_detector").field("detector_id"))
+                    .aggregation(PipelineAggregatorBuilders.maxBucket("best", "by_detector>_count")),
+                "min_doc_count of aggregation [by_detector]",
+                new SearchSourceBuilder().aggregation(AggregationBuilders.terms("by_detector").field("detector_id").minDocCount(2)),
+                "min_doc_count of aggregation [by_grade]",
+                new SearchSourceBuilder()
+                    .aggregation(
+                        AggregationBuilders
+                            .terms("by_detector")
+                            .field("detector_id")
+                            .subAggregation(AggregationBuilders.histogram("by_grade").field("anomaly_grade").interval(0.1).minDocCount(2))
+                    ),
+                "min_doc_count of aggregation [by_hour]",
+                new SearchSourceBuilder()
+                    .aggregation(
+                        AggregationBuilders
+                            .dateHistogram("by_hour")
+                            .field("execution_end_time")
+                            .fixedInterval(DateHistogramInterval.HOUR)
+                            .minDocCount(2)
+                    )
+            );
+        refused.forEach((expected, source) -> assertEquals(expected, ResultSearchMerger.refusedAggregation(source).orElse("accepted")));
+    }
+
+    /** The detector list of OpenSearch Dashboards aggregates results by detector id with max sub-aggregations. */
+    public void testTheDashboardsDetectorListShapeIsMerged() {
+        SearchSourceBuilder source = new SearchSourceBuilder()
+            .size(0)
+            .aggregation(
+                AggregationBuilders
+                    .terms("by_detector")
+                    .field("detector_id")
+                    .size(1000)
+                    .subAggregation(AggregationBuilders.max("max_grade").field("anomaly_grade"))
+                    .subAggregation(AggregationBuilders.max("latest").field("data_end_time"))
+            );
+        assertEquals(Optional.empty(), ResultSearchMerger.refusedAggregation(source));
+        assertEquals(Optional.empty(), ResultSearchMerger.refusedAggregation(null));
+
+        SearchResponse merged = ResultSearchMerger
+            .merge(
+                source,
+                response(byDetector(bucket("a", 2, 0.5, 10), bucket("b", 1, 0.9, 20)), TotalHits.Relation.EQUAL_TO),
+                response(byDetector(bucket("a", 3, 0.7, 5), bucket("c", 1, 0.1, 30)), TotalHits.Relation.EQUAL_TO),
+                REDUCE
+            );
+        StringTerms terms = merged.getAggregations().get("by_detector");
+        Map<String, Long> counts = new java.util.TreeMap<>();
+        Map<String, Double> grades = new java.util.TreeMap<>();
+        for (StringTerms.Bucket bucket : terms.getBuckets()) {
+            counts.put(bucket.getKeyAsString(), bucket.getDocCount());
+            grades.put(bucket.getKeyAsString(), ((InternalMax) bucket.getAggregations().get("max_grade")).getValue());
+        }
+        assertEquals(Map.of("a", 5L, "b", 1L, "c", 1L), counts);
+        assertEquals(Map.of("a", 0.7, "b", 0.9, "c", 0.1), grades);
+    }
+
+    private static StringTerms.Bucket bucket(String key, long count, double grade, double latest) {
+        return new StringTerms.Bucket(
+            new BytesRef(key),
+            count,
+            InternalAggregations
+                .from(
+                    List
+                        .of(
+                            new InternalMax("max_grade", grade, DocValueFormat.RAW, Map.of()),
+                            new InternalMax("latest", latest, DocValueFormat.RAW, Map.of())
+                        )
+                ),
+            false,
+            0,
+            DocValueFormat.RAW
+        );
+    }
+
+    private static InternalAggregations byDetector(StringTerms.Bucket... buckets) {
+        return InternalAggregations
+            .from(
+                List
+                    .of(
+                        new StringTerms(
+                            "by_detector",
+                            BucketOrder.key(true),
+                            BucketOrder.count(false),
+                            Map.of(),
+                            DocValueFormat.RAW,
+                            1000,
+                            false,
+                            0,
+                            List.of(buckets),
+                            0,
+                            new TermsAggregator.BucketCountThresholds(1, 0, 1000, 1000)
+                        )
+                    )
+            );
+    }
+
+    public void testADescendingFieldSortPutsMissingValuesLast() {
+        SearchResponse merged = ResultSearchMerger
+            .merge(
+                new SearchSourceBuilder().sort("data_start_time", SortOrder.DESC).size(3),
+                response(null, TotalHits.Relation.EQUAL_TO, hit("a", 0f), hit("b", 0f, 10L)),
+                response(null, TotalHits.Relation.EQUAL_TO, hit("c", 0f, 20L)),
+                REDUCE
+            );
+        assertEquals(List.of("c", "b", "a"), ids(merged));
+    }
+
+    /** With track_total_hits false a group reports no total, and a forbidden group adds none. */
+    public void testAForbiddenGroupAddsNoTotal() {
+        SearchHits untracked = new SearchHits(new SearchHit[] { hit("a", 1f) }, null, 1f);
+        SearchResponse first = new SearchResponse(
+            new InternalSearchResponse(untracked, null, null, null, false, null, 1),
+            null,
+            1,
+            1,
+            0,
+            1,
+            ShardSearchFailure.EMPTY_ARRAY,
+            SearchResponse.Clusters.EMPTY
+        );
+        SearchResponse merged = ResultSearchMerger
+            .merge(new SearchSourceBuilder().trackTotalHits(false), first, ResultSearchMerger.emptyResponse(), REDUCE);
+        assertNull(merged.getHits().getTotalHits());
+        assertEquals(List.of("a"), ids(merged));
     }
 }

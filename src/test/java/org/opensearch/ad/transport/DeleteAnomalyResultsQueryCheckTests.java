@@ -29,6 +29,7 @@ import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.logging.HeaderWarning;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
@@ -148,14 +149,19 @@ public class DeleteAnomalyResultsQueryCheckTests extends OpenSearchTestCase {
     @SuppressWarnings("unchecked")
     public void testResolvingTheIndicesOfARestRequestAddsNoWarning() {
         threadContext.putHeader(IndexNameExpressionResolver.SYSTEM_INDEX_ACCESS_CONTROL_HEADER_KEY, Boolean.FALSE.toString());
-        action
-            .doExecute(
-                null,
-                new DeleteByQueryRequest(ADCommonName.ANOMALY_RESULT_INDEX_ALIAS).setQuery(QueryBuilders.matchAllQuery()),
-                mock(ActionListener.class)
-            );
+        HeaderWarning.setThreadContext(threadContext);
+        try {
+            action
+                .doExecute(
+                    null,
+                    new DeleteByQueryRequest(ADCommonName.ANOMALY_RESULT_INDEX_ALIAS).setQuery(QueryBuilders.matchAllQuery()),
+                    mock(ActionListener.class)
+                );
+        } finally {
+            HeaderWarning.removeThreadContext(threadContext);
+        }
         verify(client, times(1)).execute(eq(DeleteByQueryAction.INSTANCE), any(), any());
-        assertNoDeprecationWarnings();
+        assertNull(threadContext.getResponseHeaders().get("Warning"));
     }
 
     @SuppressWarnings("unchecked")

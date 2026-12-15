@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 import org.apache.logging.log4j.LogManager;
@@ -261,6 +262,19 @@ public class SearchAnomalyResultTransportAction extends HandledTransportAction<S
         SearchSourceBuilder source = request.source();
         if (source != null && source.collapse() != null) {
             listener.onFailure(new IllegalArgumentException("Collapse is not accepted in a search of default and custom result indices"));
+            return;
+        }
+        Optional<String> refusedAggregation = ResultSearchMerger.refusedAggregation(source);
+        if (refusedAggregation.isPresent()) {
+            listener
+                .onFailure(
+                    new IllegalArgumentException(
+                        "The "
+                            + refusedAggregation.get()
+                            + " is not accepted in a search of default and custom result indices, because the results of the two"
+                            + " groups cannot be merged for it"
+                    )
+                );
             return;
         }
         SearchRequest defaultRequest = new SearchRequest(request)

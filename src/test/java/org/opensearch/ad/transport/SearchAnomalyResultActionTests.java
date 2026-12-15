@@ -67,9 +67,11 @@ import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
 import org.opensearch.search.SearchService;
 import org.opensearch.search.aggregations.Aggregation;
+import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.Aggregations;
 import org.opensearch.search.aggregations.BucketOrder;
 import org.opensearch.search.aggregations.InternalOrder;
+import org.opensearch.search.aggregations.PipelineAggregatorBuilders;
 import org.opensearch.search.aggregations.bucket.terms.StringTerms;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregator;
 import org.opensearch.search.builder.SearchSourceBuilder;
@@ -388,6 +390,37 @@ public class SearchAnomalyResultActionTests extends HistoricalAnalysisIntegTestC
                 merged
             );
         assertEquals(1, merged.actionGet().getHits().getHits().length);
+    }
+
+    /** A search of default and custom result indices with an aggregation the merge cannot reduce again fails with 400. */
+    @Test
+    public void testAnAggregationTheMergeCannotReduceIsRefusedBeforeAnySearch() {
+        SearchRequest request = new SearchRequest()
+            .indices(ALL_AD_RESULTS_INDEX_PATTERN, "opensearch-ad-plugin-result-test")
+            .source(
+                new SearchSourceBuilder()
+                    .size(0)
+                    .aggregation(
+                        AggregationBuilders
+                            .terms("by_detector")
+                            .field("detector_id")
+                            .subAggregation(PipelineAggregatorBuilders.bucketSort("page", List.of()).from(1))
+                    )
+            );
+        PlainActionFuture<SearchResponse> merged = PlainActionFuture.newFuture();
+        action
+            .processMultiSearchResponse(
+                readable(1),
+                List.of("opensearch-ad-plugin-result-test"),
+                new ArrayList<>(List.of(ALL_AD_RESULTS_INDEX_PATTERN)),
+                request,
+                merged
+            );
+        assertTrue("the refusal comes before any search", merged.isDone());
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, merged::actionGet);
+        assertTrue(e.getMessage(), e.getMessage().contains("pipeline aggregation [page]"));
+        assertEquals(RestStatus.BAD_REQUEST, org.opensearch.ExceptionsHelper.status(e));
+        verify(searchHandler, never()).searchCallerSource(any(), any(), any());
     }
 
     private static MultiSearchResponse readable(int count) {

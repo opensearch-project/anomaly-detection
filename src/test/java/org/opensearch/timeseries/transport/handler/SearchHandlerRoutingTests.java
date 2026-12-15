@@ -33,6 +33,7 @@ import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.logging.HeaderWarning;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
@@ -272,11 +273,16 @@ public class SearchHandlerRoutingTests extends OpenSearchTestCase {
     /** A REST request sets the header that turns off system index access; resolving its indices adds no warning. */
     public void testResolvingTheIndicesOfARestRequestAddsNoWarning() {
         threadContext.putHeader(IndexNameExpressionResolver.SYSTEM_INDEX_ACCESS_CONTROL_HEADER_KEY, Boolean.FALSE.toString());
-        search(matchAll(ADCommonName.ANOMALY_RESULT_INDEX_ALIAS));
-        search(matchAll(RESULT_HISTORY));
-        search(matchAll(USER_INDEX));
+        HeaderWarning.setThreadContext(threadContext);
+        try {
+            search(matchAll(ADCommonName.ANOMALY_RESULT_INDEX_ALIAS));
+            search(matchAll(RESULT_HISTORY));
+            search(matchAll(USER_INDEX));
+        } finally {
+            HeaderWarning.removeThreadContext(threadContext);
+        }
         assertEquals(3, searched.size());
-        assertNoDeprecationWarnings();
+        assertNull(threadContext.getResponseHeaders().get("Warning"));
     }
 
     public void testPluginIndexPatternsAreTheRegisteredSystemIndices() {
