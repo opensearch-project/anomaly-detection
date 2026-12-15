@@ -10,16 +10,20 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.BytesRef;
 import org.opensearch.action.search.SearchResponse;
-import org.opensearch.action.search.ShardSearchFailure;
-import org.opensearch.common.util.BigArrays;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
+import org.opensearch.index.query.BoolQueryBuilder;
+import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.script.Script;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
+import org.opensearch.search.SearchModule;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.BucketOrder;
 import org.opensearch.search.aggregations.InternalAggregation;
@@ -29,27 +33,23 @@ import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval
 import org.opensearch.search.aggregations.bucket.terms.StringTerms;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregator;
 import org.opensearch.search.aggregations.metrics.InternalMax;
-import org.opensearch.search.aggregations.pipeline.PipelineAggregator.PipelineTree;
 import org.opensearch.search.builder.SearchSourceBuilder;
-import org.opensearch.search.internal.InternalSearchResponse;
+import org.opensearch.search.collapse.CollapseBuilder;
 import org.opensearch.search.sort.ScoreSortBuilder;
 import org.opensearch.search.sort.ScriptSortBuilder;
 import org.opensearch.search.sort.SortOrder;
+import org.opensearch.test.InternalAggregationTestCase;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.timeseries.TestHelpers;
 
 public class ResultSearchMergerTests extends OpenSearchTestCase {
 
-    private static final InternalAggregation.ReduceContextBuilder REDUCE = new InternalAggregation.ReduceContextBuilder() {
-        @Override
-        public InternalAggregation.ReduceContext forPartialReduction() {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public InternalAggregation.ReduceContext forFinalReduction() {
-            return InternalAggregation.ReduceContext.forFinalReduction(BigArrays.NON_RECYCLING_INSTANCE, null, b -> {}, PipelineTree.EMPTY);
-        }
-    };
+    private static final InternalAggregation.ReduceContextBuilder REDUCE = InternalAggregationTestCase.emptyReduceContextBuilder();
+    private static final NamedWriteableRegistry REGISTRY = new NamedWriteableRegistry(
+        new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables()
+    );
+    private static final String MERGE_REFUSED = " is not accepted in a search of default and custom result indices, because the results"
+        + " of the two groups cannot be merged for it";
 
     private static SearchHit hit(String id, float score, Object... sortValues) {
         SearchHit hit = new SearchHit(0, id, Collections.emptyMap(), Collections.emptyMap());
@@ -64,17 +64,7 @@ public class ResultSearchMergerTests extends OpenSearchTestCase {
 
     private static SearchResponse response(InternalAggregations aggregations, TotalHits.Relation relation, SearchHit... hits) {
         float max = (float) Arrays.stream(hits).mapToDouble(SearchHit::getScore).max().orElse(Float.NaN);
-        SearchHits searchHits = new SearchHits(hits, new TotalHits(hits.length, relation), max);
-        return new SearchResponse(
-            new InternalSearchResponse(searchHits, aggregations, null, null, false, null, 1),
-            null,
-            2,
-            2,
-            0,
-            5,
-            ShardSearchFailure.EMPTY_ARRAY,
-            SearchResponse.Clusters.EMPTY
-        );
+        return TestHelpers.searchResponse(new SearchHits(hits, new TotalHits(hits.length, relation), max), aggregations, 2);
     }
 
     private static List<String> ids(SearchResponse response) {
@@ -82,10 +72,21 @@ public class ResultSearchMergerTests extends OpenSearchTestCase {
     }
 
     public void testEachGroupIsSearchedForTheFirstFromPlusSizeHits() {
-        SearchSourceBuilder group = ResultSearchMerger.groupSource(new SearchSourceBuilder().from(5).size(7));
+        SearchSourceBuilder group = ResultSearchMerger.groupSource(new SearchSourceBuilder().from(5).size(7), REGISTRY);
         assertEquals(0, group.from());
         assertEquals(12, group.size());
-        assertEquals(10, ResultSearchMerger.groupSource(null).size());
+        assertEquals(10, ResultSearchMerger.groupSource(null, REGISTRY).size());
+    }
+
+    /** Each group gets its own copy of the query, so a filter that one group adds stays in that group. */
+    public void testEachGroupGetsItsOwnQuery() {
+        SearchSourceBuilder source = new SearchSourceBuilder().query(QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("a", "b")));
+        SearchSourceBuilder first = ResultSearchMerger.groupSource(source, REGISTRY);
+        SearchSourceBuilder second = ResultSearchMerger.groupSource(source, REGISTRY);
+        ((BoolQueryBuilder) first.query()).filter(QueryBuilders.termQuery("c", "d"));
+        assertEquals(1, ((BoolQueryBuilder) second.query()).filter().size());
+        assertEquals(1, ((BoolQueryBuilder) source.query()).filter().size());
+        assertEquals(source.query(), second.query());
     }
 
     public void testHitsAreOrderedByScoreAndPaged() {
@@ -158,16 +159,21 @@ public class ResultSearchMergerTests extends OpenSearchTestCase {
         assertEquals(List.of("b", "c", "a", "d"), ids(merged));
     }
 
+    /** A sort that the merge cannot apply is refused before the search; the merge keeps a guard for it. */
     public void testASortThatCannotBeMergedIsRefused() {
         SearchSourceBuilder source = new SearchSourceBuilder()
             .sort(new ScriptSortBuilder(new Script("doc['value'].value"), ScriptSortBuilder.ScriptSortType.NUMBER));
+        assertEquals(Optional.of("Cannot merge results sorted by [_script]"), ResultSearchMerger.refusedPart(source));
         SearchResponse first = response(null, TotalHits.Relation.EQUAL_TO, hit("a", 1f));
         SearchResponse second = response(null, TotalHits.Relation.EQUAL_TO, hit("b", 1f));
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> ResultSearchMerger.merge(source, first, second, REDUCE)
+        expectThrows(IllegalStateException.class, () -> ResultSearchMerger.merge(source, first, second, REDUCE));
+    }
+
+    public void testCollapseIsRefused() {
+        assertEquals(
+            Optional.of("Collapse is not accepted in a search of default and custom result indices"),
+            ResultSearchMerger.refusedPart(new SearchSourceBuilder().collapse(new CollapseBuilder("model_id")))
         );
-        assertTrue(e.getMessage(), e.getMessage().contains("Cannot merge results sorted by"));
     }
 
     public void testAnEmptyGroupKeepsTheResponseOfTheOtherGroup() {
@@ -188,7 +194,7 @@ public class ResultSearchMergerTests extends OpenSearchTestCase {
     public void testAggregationsTheMergeCannotReduceAgainAreRefused() {
         Map<String, SearchSourceBuilder> refused = Map
             .of(
-                "pipeline aggregation [page]",
+                "The pipeline aggregation [page]" + MERGE_REFUSED,
                 new SearchSourceBuilder()
                     .aggregation(
                         AggregationBuilders
@@ -196,13 +202,13 @@ public class ResultSearchMergerTests extends OpenSearchTestCase {
                             .field("detector_id")
                             .subAggregation(PipelineAggregatorBuilders.bucketSort("page", List.of()).from(1))
                     ),
-                "pipeline aggregation [best]",
+                "The pipeline aggregation [best]" + MERGE_REFUSED,
                 new SearchSourceBuilder()
                     .aggregation(AggregationBuilders.terms("by_detector").field("detector_id"))
                     .aggregation(PipelineAggregatorBuilders.maxBucket("best", "by_detector>_count")),
-                "min_doc_count of aggregation [by_detector]",
+                "The min_doc_count of aggregation [by_detector]" + MERGE_REFUSED,
                 new SearchSourceBuilder().aggregation(AggregationBuilders.terms("by_detector").field("detector_id").minDocCount(2)),
-                "min_doc_count of aggregation [by_grade]",
+                "The min_doc_count of aggregation [by_grade]" + MERGE_REFUSED,
                 new SearchSourceBuilder()
                     .aggregation(
                         AggregationBuilders
@@ -210,7 +216,7 @@ public class ResultSearchMergerTests extends OpenSearchTestCase {
                             .field("detector_id")
                             .subAggregation(AggregationBuilders.histogram("by_grade").field("anomaly_grade").interval(0.1).minDocCount(2))
                     ),
-                "min_doc_count of aggregation [by_hour]",
+                "The min_doc_count of aggregation [by_hour]" + MERGE_REFUSED,
                 new SearchSourceBuilder()
                     .aggregation(
                         AggregationBuilders
@@ -220,7 +226,7 @@ public class ResultSearchMergerTests extends OpenSearchTestCase {
                             .minDocCount(2)
                     )
             );
-        refused.forEach((expected, source) -> assertEquals(expected, ResultSearchMerger.refusedAggregation(source).orElse("accepted")));
+        refused.forEach((expected, source) -> assertEquals(expected, ResultSearchMerger.refusedPart(source).orElse("accepted")));
     }
 
     /** The detector list of OpenSearch Dashboards aggregates results by detector id with max sub-aggregations. */
@@ -235,8 +241,8 @@ public class ResultSearchMergerTests extends OpenSearchTestCase {
                     .subAggregation(AggregationBuilders.max("max_grade").field("anomaly_grade"))
                     .subAggregation(AggregationBuilders.max("latest").field("data_end_time"))
             );
-        assertEquals(Optional.empty(), ResultSearchMerger.refusedAggregation(source));
-        assertEquals(Optional.empty(), ResultSearchMerger.refusedAggregation(null));
+        assertEquals(Optional.empty(), ResultSearchMerger.refusedPart(source));
+        assertEquals(Optional.empty(), ResultSearchMerger.refusedPart(null));
 
         SearchResponse merged = ResultSearchMerger
             .merge(
@@ -246,8 +252,8 @@ public class ResultSearchMergerTests extends OpenSearchTestCase {
                 REDUCE
             );
         StringTerms terms = merged.getAggregations().get("by_detector");
-        Map<String, Long> counts = new java.util.TreeMap<>();
-        Map<String, Double> grades = new java.util.TreeMap<>();
+        Map<String, Long> counts = new TreeMap<>();
+        Map<String, Double> grades = new TreeMap<>();
         for (StringTerms.Bucket bucket : terms.getBuckets()) {
             counts.put(bucket.getKeyAsString(), bucket.getDocCount());
             grades.put(bucket.getKeyAsString(), ((InternalMax) bucket.getAggregations().get("max_grade")).getValue());
@@ -309,17 +315,7 @@ public class ResultSearchMergerTests extends OpenSearchTestCase {
 
     /** With track_total_hits false a group reports no total, and a forbidden group adds none. */
     public void testAForbiddenGroupAddsNoTotal() {
-        SearchHits untracked = new SearchHits(new SearchHit[] { hit("a", 1f) }, null, 1f);
-        SearchResponse first = new SearchResponse(
-            new InternalSearchResponse(untracked, null, null, null, false, null, 1),
-            null,
-            1,
-            1,
-            0,
-            1,
-            ShardSearchFailure.EMPTY_ARRAY,
-            SearchResponse.Clusters.EMPTY
-        );
+        SearchResponse first = TestHelpers.searchResponse(new SearchHits(new SearchHit[] { hit("a", 1f) }, null, 1f), null, 1);
         SearchResponse merged = ResultSearchMerger
             .merge(new SearchSourceBuilder().trackTotalHits(false), first, ResultSearchMerger.emptyResponse(), REDUCE);
         assertNull(merged.getHits().getTotalHits());

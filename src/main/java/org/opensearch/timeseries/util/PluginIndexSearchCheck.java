@@ -8,19 +8,21 @@ package org.opensearch.timeseries.util;
 import java.io.IOException;
 import java.util.Collection;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.opensearch.common.xcontent.XContentFactory;
-import org.opensearch.common.xcontent.XContentHelper;
 import org.opensearch.core.common.bytes.BytesReference;
+import org.opensearch.core.xcontent.DeprecationHandler;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
+import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.core.xcontent.ToXContent;
 import org.opensearch.core.xcontent.XContentBuilder;
+import org.opensearch.core.xcontent.XContentParser;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.BoostingQueryBuilder;
 import org.opensearch.index.query.ConstantScoreQueryBuilder;
@@ -43,6 +45,7 @@ import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.index.query.TermsQueryBuilder;
 import org.opensearch.index.query.WildcardQueryBuilder;
 import org.opensearch.search.aggregations.AggregationBuilder;
+import org.opensearch.search.aggregations.AggregatorFactories;
 import org.opensearch.search.aggregations.PipelineAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.filter.FilterAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.filter.FiltersAggregationBuilder;
@@ -72,16 +75,9 @@ import org.opensearch.search.sort.SortBuilder;
 
 /**
  * Checks a search source that a caller supplies before it runs on this plugin's own system indices, and names the first
- * part it refuses.
- * <p>
- * The check accepts only reviewed parts. Top-level keys are either walked ({@link #WALKED_KEYS}) or hold no query,
- * script or pipeline ({@link #INERT_KEYS}); every other key is refused. Queries and aggregations are matched by exact
- * class, so a subclass that another plugin registers is refused. The check walks {@code bool}, {@code constant_score},
- * {@code dis_max}, {@code boosting} and {@code nested} queries, the filters of {@code filter} and {@code filters}
- * aggregations, sub-aggregations, sorts and {@code top_hits}. A terms lookup, inner hits, a script, a highlighter and
- * every query type outside the reviewed set, such as {@code wrapper}, {@code template} and {@code percolate}, are refused.
- * <p>
- * The check covers the source only. Request-level options are checked by the caller of this class.
+ * part it refuses. Only reviewed parts are accepted: top-level keys are walked ({@link #WALKED_KEYS}) or hold no query,
+ * script or pipeline ({@link #INERT_KEYS}), and queries and aggregations are matched by exact class, so a subclass that
+ * another plugin registers is refused. Request-level options are checked by the caller of this class.
  */
 public final class PluginIndexSearchCheck {
 
@@ -168,36 +164,105 @@ public final class PluginIndexSearchCheck {
         }
         return refusedField(source)
             .or(() -> refusedSorts(source.sorts()))
-            .or(() -> source.query() == null ? Optional.empty() : refusedQuery(source.query()))
-            .or(() -> source.postFilter() == null ? Optional.empty() : refusedQuery(source.postFilter()))
+            .or(() -> refusedQuery(source.query()))
+            .or(() -> refusedQuery(source.postFilter()))
             .or(() -> refusedCollapse(source.collapse()))
             .or(
-                () -> source.aggregations() == null
-                    ? Optional.empty()
-                    : refusedAggregations(
-                        source.aggregations().getAggregatorFactories(),
-                        source.aggregations().getPipelineAggregatorFactories()
-                    )
+                () -> firstRefusedAggregation(
+                    source.aggregations(),
+                    PluginIndexSearchCheck::refusedAggregation,
+                    pipeline -> pipeline.getClass() == BucketSortPipelineAggregationBuilder.class
+                        ? Optional.empty()
+                        : Optional.of("pipeline aggregation [" + pipeline.getType() + "]")
+                )
             );
     }
 
     /**
-     * Names the first top-level field outside the allowlist. The source is read back from its own XContent, which
-     * writes every part that is set, so a field added to the source later is refused until it is reviewed here.
+     * Walks aggregations and their sub-aggregations, and returns the first refusal. At each level the pipeline
+     * aggregations are checked first, then each aggregation before its sub-aggregations.
+     *
+     * @param aggregations the aggregations of a source; null means none
+     * @param aggregationCheck names the refused part of one aggregation, or returns empty
+     * @param pipelineCheck names the refused part of one pipeline aggregation, or returns empty
+     * @return the first refusal, or empty
+     */
+    public static Optional<String> firstRefusedAggregation(
+        AggregatorFactories.Builder aggregations,
+        Function<AggregationBuilder, Optional<String>> aggregationCheck,
+        Function<PipelineAggregationBuilder, Optional<String>> pipelineCheck
+    ) {
+        return aggregations == null
+            ? Optional.empty()
+            : firstRefusedAggregation(
+                aggregations.getAggregatorFactories(),
+                aggregations.getPipelineAggregatorFactories(),
+                aggregationCheck,
+                pipelineCheck
+            );
+    }
+
+    private static Optional<String> firstRefusedAggregation(
+        Collection<AggregationBuilder> aggregations,
+        Collection<PipelineAggregationBuilder> pipelines,
+        Function<AggregationBuilder, Optional<String>> aggregationCheck,
+        Function<PipelineAggregationBuilder, Optional<String>> pipelineCheck
+    ) {
+        for (PipelineAggregationBuilder pipeline : pipelines) {
+            Optional<String> refused = pipelineCheck.apply(pipeline);
+            if (refused.isPresent()) {
+                return refused;
+            }
+        }
+        for (AggregationBuilder aggregation : aggregations) {
+            Optional<String> refused = aggregationCheck
+                .apply(aggregation)
+                .or(
+                    () -> firstRefusedAggregation(
+                        aggregation.getSubAggregations(),
+                        aggregation.getPipelineAggregations(),
+                        aggregationCheck,
+                        pipelineCheck
+                    )
+                );
+            if (refused.isPresent()) {
+                return refused;
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Names the first top-level field outside the allowlist, in source order. The source is read back from its own
+     * XContent, which writes every part that is set, so a field added to the source later is refused until it is
+     * reviewed here.
      */
     private static Optional<String> refusedField(SearchSourceBuilder source) {
-        Map<String, Object> fields;
         try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
             source.toXContent(builder, ToXContent.EMPTY_PARAMS);
-            fields = XContentHelper.convertToMap(BytesReference.bytes(builder), false, MediaTypeRegistry.JSON).v2();
+            try (
+                XContentParser parser = MediaTypeRegistry.JSON
+                    .xContent()
+                    .createParser(
+                        NamedXContentRegistry.EMPTY,
+                        DeprecationHandler.THROW_UNSUPPORTED_OPERATION,
+                        BytesReference.bytes(builder).streamInput()
+                    )
+            ) {
+                parser.nextToken();
+                while (parser.nextToken() == XContentParser.Token.FIELD_NAME) {
+                    String field = parser.currentName();
+                    if (ACCEPTED_FIELDS.contains(field) == false) {
+                        return Optional.of("source field [" + field + "]");
+                    }
+                    parser.nextToken();
+                    parser.skipChildren();
+                }
+            }
         } catch (IOException | RuntimeException e) {
             return Optional.of("a source that cannot be read back");
         }
-        return new TreeSet<>(fields.keySet())
-            .stream()
-            .filter(field -> ACCEPTED_FIELDS.contains(field) == false)
-            .findFirst()
-            .map(field -> "source field [" + field + "]");
+        return Optional.empty();
     }
 
     private static Optional<String> refusedCollapse(CollapseBuilder collapse) {
@@ -218,6 +283,7 @@ public final class PluginIndexSearchCheck {
         return Optional.empty();
     }
 
+    @SuppressWarnings("deprecation")
     private static boolean isAcceptedSort(SortBuilder<?> sort) {
         if (sort.getClass() == ScoreSortBuilder.class) {
             return true;
@@ -227,12 +293,13 @@ public final class PluginIndexSearchCheck {
         }
         FieldSortBuilder fieldSort = (FieldSortBuilder) sort;
         // A nested sort carries its own filter query.
-        @SuppressWarnings("deprecation")
-        boolean hasNestedFilter = fieldSort.getNestedFilter() != null || fieldSort.getNestedPath() != null;
-        return fieldSort.getNestedSort() == null && hasNestedFilter == false;
+        return fieldSort.getNestedSort() == null && fieldSort.getNestedFilter() == null && fieldSort.getNestedPath() == null;
     }
 
     private static Optional<String> refusedQuery(QueryBuilder query) {
+        if (query == null) {
+            return Optional.empty();
+        }
         Class<?> type = query.getClass();
         if (type == BoolQueryBuilder.class) {
             BoolQueryBuilder bool = (BoolQueryBuilder) query;
@@ -264,25 +331,6 @@ public final class PluginIndexSearchCheck {
     /** Checks the queries in order and stops at the first refusal. */
     private static Optional<String> firstRefused(Stream<QueryBuilder> queries) {
         return queries.map(PluginIndexSearchCheck::refusedQuery).flatMap(Optional::stream).findFirst();
-    }
-
-    private static Optional<String> refusedAggregations(
-        Collection<AggregationBuilder> aggregations,
-        Collection<PipelineAggregationBuilder> pipelineAggregations
-    ) {
-        for (PipelineAggregationBuilder pipeline : pipelineAggregations) {
-            if (pipeline.getClass() != BucketSortPipelineAggregationBuilder.class) {
-                return Optional.of("pipeline aggregation [" + pipeline.getType() + "]");
-            }
-        }
-        for (AggregationBuilder aggregation : aggregations) {
-            Optional<String> refused = refusedAggregation(aggregation)
-                .or(() -> refusedAggregations(aggregation.getSubAggregations(), aggregation.getPipelineAggregations()));
-            if (refused.isPresent()) {
-                return refused;
-            }
-        }
-        return Optional.empty();
     }
 
     private static Optional<String> refusedAggregation(AggregationBuilder aggregation) {

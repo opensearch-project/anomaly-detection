@@ -25,6 +25,7 @@ import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.ad.ADUnitTestCase;
 import org.opensearch.ad.constant.ADCommonName;
+import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
@@ -43,6 +44,7 @@ public class ADSearchHandlerTests extends ADUnitTestCase {
     private Settings settings;
     private ClusterService clusterService;
     private ADSearchHandler searchHandler;
+    private IndexNameExpressionResolver resolver;
     private ClusterSettings clusterSettings;
 
     private SearchRequest request;
@@ -76,7 +78,8 @@ public class ADSearchHandlerTests extends ADUnitTestCase {
         when(client.threadPool().getThreadContext()).thenReturn(threadContext);
         when(mockThreadPool.getThreadContext()).thenReturn(threadContext);
         pluginClient = TestHelpers.createPluginClient(client);
-        searchHandler = new ADSearchHandler(settings, clusterService, client, pluginClient);
+        resolver = new IndexNameExpressionResolver(threadContext);
+        searchHandler = new ADSearchHandler(settings, clusterService, client, pluginClient, resolver);
 
         request = mock(SearchRequest.class);
         listener = mock(ActionListener.class);
@@ -92,7 +95,7 @@ public class ADSearchHandlerTests extends ADUnitTestCase {
         settings = Settings.builder().put(AD_FILTER_BY_BACKEND_ROLES.getKey(), true).build();
         clusterService = new ClusterService(settings, clusterSettings, mock(ThreadPool.class), null);
 
-        searchHandler = new ADSearchHandler(settings, clusterService, client, pluginClient);
+        searchHandler = new ADSearchHandler(settings, clusterService, client, pluginClient, resolver);
         searchHandler.search(request, ADCommonName.AD_RESOURCE_TYPE, listener);
         verify(listener, times(1)).onFailure(any());
     }
@@ -101,7 +104,7 @@ public class ADSearchHandlerTests extends ADUnitTestCase {
         settings = Settings.builder().put(AD_FILTER_BY_BACKEND_ROLES.getKey(), true).build();
         clusterService = new ClusterService(settings, clusterSettings, mock(ThreadPool.class), null);
 
-        searchHandler = new ADSearchHandler(settings, clusterService, client, pluginClient);
+        searchHandler = new ADSearchHandler(settings, clusterService, client, pluginClient, resolver);
         searchHandler.search(matchAllRequest(), ADCommonName.AD_RESOURCE_TYPE, listener);
         verify(client, times(1)).search(any(), any());
     }

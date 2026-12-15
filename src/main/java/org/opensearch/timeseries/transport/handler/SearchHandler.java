@@ -30,7 +30,6 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.commons.authuser.User;
 import org.opensearch.core.action.ActionListener;
-import org.opensearch.timeseries.TimeSeriesAnalyticsPlugin;
 import org.opensearch.timeseries.constant.CommonMessages;
 import org.opensearch.timeseries.util.ParseUtils;
 import org.opensearch.timeseries.util.PluginClient;
@@ -46,30 +45,53 @@ public class SearchHandler {
     private final Client client;
     private final PluginClient pluginClient;
     private final ClusterService clusterService;
+    private final IndexNameExpressionResolver indexNameExpressionResolver;
     private volatile Boolean filterEnabled;
-    private IndexNameExpressionResolver indexNameExpressionResolver;
 
     public SearchHandler(
         Settings settings,
         ClusterService clusterService,
         Client client,
         PluginClient pluginClient,
+        IndexNameExpressionResolver indexNameExpressionResolver,
         Setting<Boolean> filterByBackendRoleSetting
     ) {
         this.client = client;
         this.pluginClient = pluginClient;
         this.clusterService = clusterService;
+        this.indexNameExpressionResolver = indexNameExpressionResolver;
         filterEnabled = filterByBackendRoleSetting.get(settings);
         clusterService.getClusterSettings().addSettingsUpdateConsumer(filterByBackendRoleSetting, it -> filterEnabled = it);
     }
 
     /**
-     * Runs a search whose source the caller supplied, chosen by the concrete indices that the request reads. A search
-     * that reads no system index of this plugin runs as the caller, so the caller's index permissions, document level
-     * security, field level security and field masking apply. A search that reads only system indices of this plugin
-     * runs through {@link #search} on the resolved indices, after its source passes {@link PluginIndexSearchCheck} and
-     * the request sets no search pipeline, scroll, routing or preference. A search that reads both is refused.
-     * The caller is the user in the current thread context, so a callback must restore that context first.
+     * Runs a caller's search on {@code defaultIndex} when the request names no index, through
+     * {@link #searchCallerSource(SearchRequest, String, ActionListener)}. A request without indices, such as one from
+     * the node client, then returns no hits when that index does not exist.
+     *
+     * @param request        search request from the caller
+     * @param resourceType   resource type that the request searches
+     * @param defaultIndex   index to search when the request names none
+     * @param actionListener action listener
+     */
+    public void searchCallerSource(
+        SearchRequest request,
+        String resourceType,
+        String defaultIndex,
+        ActionListener<SearchResponse> actionListener
+    ) {
+        if (request.indices() == null || request.indices().length == 0) {
+            request.indices(defaultIndex).indicesOptions(IndicesOptions.lenientExpandOpen());
+        }
+        searchCallerSource(request, resourceType, actionListener);
+    }
+
+    /**
+     * Runs a search whose source the caller supplied, with the client that its concrete indices take. A search of no
+     * system index of this plugin runs as the caller, so the caller's index permissions and document and field level
+     * security apply. A search of only system indices of this plugin runs through {@link #search} after the request
+     * passes the source and request checks. A search of both is refused. The caller is the user in the current thread
+     * context, so a callback must restore that context first.
      *
      * @param request        search request from the caller
      * @param resourceType   resource type that the request searches
@@ -79,8 +101,7 @@ public class SearchHandler {
         ClusterState state = clusterService.state();
         PluginIndices.Scope scope;
         try {
-            scope = PluginIndices
-                .scope(state, indexNameExpressionResolver(), request.indices(), TimeSeriesAnalyticsPlugin.SYSTEM_INDICES.keySet());
+            scope = PluginIndices.scope(state, indexNameExpressionResolver, request.indices(), PluginIndices.SYSTEM_INDICES.keySet());
         } catch (RuntimeException e) {
             actionListener.onFailure(e);
             return;
@@ -99,6 +120,16 @@ public class SearchHandler {
             actionListener.onFailure(new IllegalArgumentException("A search cannot read both plugin indices and other indices"));
             return;
         }
+        searchPluginIndices(state, request, resourceType, actionListener);
+    }
+
+    /** Checks a caller's search of plugin indices, then runs it on the checked concrete indices through {@link #search}. */
+    private void searchPluginIndices(
+        ClusterState state,
+        SearchRequest request,
+        String resourceType,
+        ActionListener<SearchResponse> actionListener
+    ) {
         Optional<String> refused = refusedRequestPart(request).or(() -> PluginIndexSearchCheck.refusedPart(request.source()));
         if (refused.isPresent()) {
             actionListener
@@ -112,7 +143,8 @@ public class SearchHandler {
                 );
             return;
         }
-        String[] concrete = PluginIndices.openIndices(state, indexNameExpressionResolver(), request.indices());
+        String[] concrete = PluginIndices
+            .concreteIndices(state, indexNameExpressionResolver, request.indices(), IndicesOptions.lenientExpandOpenHidden());
         if (concrete.length > 0) {
             // Search the indices that were checked, not names that can resolve differently later.
             request.indices(concrete);
@@ -142,13 +174,6 @@ public class SearchHandler {
             return Optional.of("preference");
         }
         return Optional.empty();
-    }
-
-    private IndexNameExpressionResolver indexNameExpressionResolver() {
-        if (indexNameExpressionResolver == null) {
-            indexNameExpressionResolver = new IndexNameExpressionResolver(client.threadPool().getThreadContext());
-        }
-        return indexNameExpressionResolver;
     }
 
     /**

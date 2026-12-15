@@ -12,26 +12,23 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.opensearch.ad.settings.AnomalyDetectorSettings.AD_FILTER_BY_BACKEND_ROLES;
+import static org.opensearch.timeseries.TestHelpers.indexMetadata;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 
-import org.mockito.ArgumentCaptor;
-import org.opensearch.Version;
+import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.ad.constant.ADCommonName;
 import org.opensearch.ad.indices.ADIndexManagement;
 import org.opensearch.ad.transport.handler.ADSearchHandler;
-import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.AliasMetadata;
-import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
-import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.logging.HeaderWarning;
 import org.opensearch.common.settings.ClusterSettings;
@@ -50,6 +47,7 @@ import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.timeseries.TestHelpers;
 import org.opensearch.timeseries.TimeSeriesAnalyticsPlugin;
 import org.opensearch.timeseries.resources.ResourceSharingClientAccessor;
+import org.opensearch.timeseries.util.PluginIndexSearchCheck;
 import org.opensearch.timeseries.util.PluginIndices;
 import org.opensearch.transport.client.Client;
 
@@ -81,7 +79,13 @@ public class SearchHandlerRoutingTests extends OpenSearchTestCase {
         clusterService = mock(ClusterService.class);
         when(clusterService.getClusterSettings()).thenReturn(new ClusterSettings(settings, Set.of(AD_FILTER_BY_BACKEND_ROLES)));
         when(clusterService.state()).thenReturn(clusterState());
-        searchHandler = new ADSearchHandler(settings, clusterService, client, TestHelpers.createPluginClient(client));
+        searchHandler = new ADSearchHandler(
+            settings,
+            clusterService,
+            client,
+            TestHelpers.createPluginClient(client),
+            new IndexNameExpressionResolver(threadContext)
+        );
 
         callerContextAtSearch = new ArrayList<>();
         searched = new ArrayList<>();
@@ -104,25 +108,16 @@ public class SearchHandlerRoutingTests extends OpenSearchTestCase {
 
     /** Plugin system indices, user indices and aliases over both kinds. */
     private static ClusterState clusterState() {
-        Metadata.Builder metadata = Metadata
-            .builder()
-            .put(index(ADCommonName.CONFIG_INDEX, true).putAlias(AliasMetadata.builder("configs-by-user-alias")))
-            .put(index(ForecastCommonName.CONFIG_INDEX, true))
-            .put(index(RESULT_HISTORY, true).putAlias(AliasMetadata.builder(ADCommonName.ANOMALY_RESULT_INDEX_ALIAS)))
-            .put(index(ADCommonName.DETECTION_STATE_INDEX, true))
-            .put(index(USER_INDEX, false).putAlias(AliasMetadata.builder(".opendistro-anomaly-results-lookalike")))
-            .put(index(CUSTOM_RESULT, false))
-            .put(index(".opendistro-anomaly-results-not-system", false));
-        return ClusterState.builder(new ClusterName("test")).metadata(metadata).build();
-    }
-
-    private static IndexMetadata.Builder index(String name, boolean system) {
-        return IndexMetadata
-            .builder(name)
-            .settings(Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT))
-            .numberOfShards(1)
-            .numberOfReplicas(0)
-            .system(system);
+        return TestHelpers
+            .clusterStateWith(
+                indexMetadata(ADCommonName.CONFIG_INDEX, true).putAlias(AliasMetadata.builder("configs-by-user-alias")),
+                indexMetadata(ForecastCommonName.CONFIG_INDEX, true),
+                indexMetadata(RESULT_HISTORY, true).putAlias(AliasMetadata.builder(ADCommonName.ANOMALY_RESULT_INDEX_ALIAS)),
+                indexMetadata(ADCommonName.DETECTION_STATE_INDEX, true),
+                indexMetadata(USER_INDEX, false).putAlias(AliasMetadata.builder(".opendistro-anomaly-results-lookalike")),
+                indexMetadata(CUSTOM_RESULT, false),
+                indexMetadata(".opendistro-anomaly-results-not-system", false)
+            );
     }
 
     private static SearchRequest matchAll(String... indices) {
@@ -134,13 +129,9 @@ public class SearchHandlerRoutingTests extends OpenSearchTestCase {
             .source(new SearchSourceBuilder().query(QueryBuilders.termsLookupQuery("detector_id", new TermsLookup("other", "1", "ids"))));
     }
 
-    @SuppressWarnings("unchecked")
     private Exception failureOf(SearchRequest request) {
-        ActionListener<SearchResponse> listener = mock(ActionListener.class);
-        searchHandler.searchCallerSource(request, ADCommonName.AD_RESOURCE_TYPE, listener);
-        ArgumentCaptor<Exception> failure = ArgumentCaptor.forClass(Exception.class);
-        verify(listener).onFailure(failure.capture());
-        return failure.getValue();
+        return TestHelpers
+            .<SearchResponse>failureOf(listener -> searchHandler.searchCallerSource(request, ADCommonName.AD_RESOURCE_TYPE, listener));
     }
 
     @SuppressWarnings("unchecked")
@@ -177,7 +168,7 @@ public class SearchHandlerRoutingTests extends OpenSearchTestCase {
     }
 
     public void testAPluginIndexNameThatResolvesToNothingStaysOnThePluginPath() {
-        when(clusterService.state()).thenReturn(ClusterState.builder(new ClusterName("empty")).build());
+        when(clusterService.state()).thenReturn(TestHelpers.clusterStateWith());
         search(matchAll(ADIndexManagement.ALL_AD_RESULTS_INDEX_PATTERN));
         search(matchAll("missing-user-index"));
         assertEquals(List.of(false, true), callerContextAtSearch);
@@ -208,10 +199,7 @@ public class SearchHandlerRoutingTests extends OpenSearchTestCase {
             Exception failure = failureOf(lookup(index));
             assertTrue(failure instanceof IllegalArgumentException);
             assertTrue(failure.getMessage(), failure.getMessage().contains("[terms query with a lookup] is not accepted"));
-            assertTrue(
-                failure.getMessage(),
-                failure.getMessage().contains(org.opensearch.timeseries.util.PluginIndexSearchCheck.ACCEPTED_FIELDS_TEXT)
-            );
+            assertTrue(failure.getMessage(), failure.getMessage().contains(PluginIndexSearchCheck.ACCEPTED_FIELDS_TEXT));
         }
         verify(client, never()).search(any(), any());
     }
@@ -266,7 +254,7 @@ public class SearchHandlerRoutingTests extends OpenSearchTestCase {
         }).when(client).execute(any(), any(), any());
 
         Exception failure = failureOf(matchAll(ADCommonName.CONFIG_INDEX));
-        assertTrue(failure.getClass().getName(), failure instanceof org.opensearch.OpenSearchStatusException);
+        assertTrue(failure.getClass().getName(), failure instanceof OpenSearchStatusException);
         verify(client, never()).search(any(), any());
     }
 
@@ -285,12 +273,24 @@ public class SearchHandlerRoutingTests extends OpenSearchTestCase {
         assertNull(threadContext.getResponseHeaders().get("Warning"));
     }
 
-    public void testPluginIndexPatternsAreTheRegisteredSystemIndices() {
+    /** A request without indices searches the given default index, and a missing default index gives no hits. */
+    public void testARequestWithoutIndicesSearchesTheDefaultIndex() {
+        SearchRequest request = new SearchRequest().source(new SearchSourceBuilder().query(QueryBuilders.matchAllQuery()));
+        searchHandler.searchCallerSource(request, ADCommonName.AD_RESOURCE_TYPE, ADCommonName.CONFIG_INDEX, mock(ActionListener.class));
+        assertArrayEquals(new String[] { ADCommonName.CONFIG_INDEX }, searched.get(0).indices());
+        assertEquals(List.of(false), callerContextAtSearch);
+        assertTrue(searched.get(0).indicesOptions().ignoreUnavailable());
+        assertTrue(searched.get(0).indicesOptions().allowNoIndices());
+
+        searchHandler
+            .searchCallerSource(matchAll(USER_INDEX), ADCommonName.AD_RESOURCE_TYPE, ADCommonName.CONFIG_INDEX, mock(ActionListener.class));
+        assertArrayEquals(new String[] { USER_INDEX }, searched.get(1).indices());
+    }
+
+    public void testPluginIndexPatternsAreTheRegisteredSystemIndicesInOrder() {
         assertEquals(
-            TimeSeriesAnalyticsPlugin.SYSTEM_INDICES.keySet(),
-            new java.util.HashSet<>(
-                new TimeSeriesAnalyticsPlugin().getSystemIndexDescriptors(Settings.EMPTY).stream().map(d -> d.getIndexPattern()).toList()
-            )
+            List.copyOf(PluginIndices.SYSTEM_INDICES.keySet()),
+            new TimeSeriesAnalyticsPlugin().getSystemIndexDescriptors(Settings.EMPTY).stream().map(d -> d.getIndexPattern()).toList()
         );
         assertEquals(
             PluginIndices.Scope.PLUGIN,
@@ -299,7 +299,7 @@ public class SearchHandlerRoutingTests extends OpenSearchTestCase {
                     clusterState(),
                     new IndexNameExpressionResolver(threadContext),
                     new String[] { RESULT_HISTORY },
-                    TimeSeriesAnalyticsPlugin.SYSTEM_INDICES.keySet()
+                    PluginIndices.SYSTEM_INDICES.keySet()
                 )
         );
     }

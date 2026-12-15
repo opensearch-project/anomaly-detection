@@ -8,6 +8,8 @@ package org.opensearch.timeseries.util;
 import static org.opensearch.timeseries.util.PluginIndexSearchCheck.refusedPart;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -34,6 +36,7 @@ import org.opensearch.indices.TermsLookup;
 import org.opensearch.script.Script;
 import org.opensearch.search.SearchExtBuilder;
 import org.opensearch.search.SearchModule;
+import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.PipelineAggregatorBuilders;
 import org.opensearch.search.aggregations.bucket.composite.TermsValuesSourceBuilder;
@@ -70,12 +73,15 @@ public class PluginIndexSearchCheckTests extends OpenSearchTestCase {
     private record Refusal(String what, String expected, SearchSourceBuilder source) {
     }
 
-    private static void assertRefusals(List<Refusal> refusals, int written) {
-        assertEquals("every written case is in the list", written, refusals.size());
-        assertEquals("case names are unique", written, refusals.stream().map(Refusal::what).distinct().count());
+    private static void assertRefusals(List<Refusal> refusals) {
+        assertEquals("case names are unique", refusals.size(), refusals.stream().map(Refusal::what).distinct().count());
         for (Refusal refusal : refusals) {
             assertEquals(refusal.what(), refusal.expected(), refusedPart(refusal.source()).orElse("accepted"));
         }
+    }
+
+    private static SearchSourceBuilder agg(AggregationBuilder aggregation) {
+        return new SearchSourceBuilder().aggregation(aggregation);
     }
 
     private static SearchSourceBuilder query(QueryBuilder query) {
@@ -227,121 +233,94 @@ public class PluginIndexSearchCheckTests extends OpenSearchTestCase {
                 new Refusal("has_child", "query [has_child]", query(new NamedLeafQuery("has_child"))),
                 new Refusal("regexp", "query [regexp]", query(QueryBuilders.regexpQuery("detector_id", "a.*")))
             );
-        assertRefusals(refusals, 17);
+        assertRefusals(refusals);
     }
 
     /** A query, script or highlighter inside an aggregation, a sort or collapse is checked like the top-level query. */
     public void testPartsInsideAggregationsSortsAndCollapseAreChecked() {
         List<Refusal> refusals = List
             .of(
-                new Refusal(
-                    "filter aggregation",
-                    LOOKUP,
-                    new SearchSourceBuilder().aggregation(AggregationBuilders.filter("f", lookup("detector_id")))
-                ),
+                new Refusal("filter aggregation", LOOKUP, agg(AggregationBuilders.filter("f", lookup("detector_id")))),
                 new Refusal(
                     "filters aggregation",
                     LOOKUP,
-                    new SearchSourceBuilder()
-                        .aggregation(AggregationBuilders.filters("f", new FiltersAggregator.KeyedFilter("k", lookup("detector_id"))))
+                    agg(AggregationBuilders.filters("f", new FiltersAggregator.KeyedFilter("k", lookup("detector_id"))))
                 ),
                 new Refusal(
                     "sub-aggregation",
                     LOOKUP,
-                    new SearchSourceBuilder()
-                        .aggregation(
-                            AggregationBuilders
-                                .terms("t")
-                                .field("detector_id")
-                                .subAggregation(AggregationBuilders.filter("f", lookup("detector_id")))
-                        )
+                    agg(
+                        AggregationBuilders
+                            .terms("t")
+                            .field("detector_id")
+                            .subAggregation(AggregationBuilders.filter("f", lookup("detector_id")))
+                    )
                 ),
                 new Refusal(
                     "significant_terms",
                     "aggregation [significant_terms]",
-                    new SearchSourceBuilder().aggregation(AggregationBuilders.significantTerms("s").field("detector_id"))
+                    agg(AggregationBuilders.significantTerms("s").field("detector_id"))
                 ),
                 new Refusal(
                     "pipeline aggregation other than bucket_sort",
                     "pipeline aggregation [max_bucket]",
-                    new SearchSourceBuilder()
-                        .aggregation(AggregationBuilders.terms("t").field("detector_id"))
+                    agg(AggregationBuilders.terms("t").field("detector_id"))
                         .aggregation(PipelineAggregatorBuilders.maxBucket("m", "t>_count"))
                 ),
                 new Refusal(
                     "sub pipeline aggregation",
                     "pipeline aggregation [bucket_script]",
-                    new SearchSourceBuilder()
-                        .aggregation(
-                            AggregationBuilders
-                                .terms("t")
-                                .field("detector_id")
-                                .subAggregation(PipelineAggregatorBuilders.bucketScript("s", Map.of("c", "_count"), script()))
-                        )
+                    agg(
+                        AggregationBuilders
+                            .terms("t")
+                            .field("detector_id")
+                            .subAggregation(PipelineAggregatorBuilders.bucketScript("s", Map.of("c", "_count"), script()))
+                    )
                 ),
                 new Refusal(
                     "terms aggregation script",
                     "script in aggregation [terms]",
-                    new SearchSourceBuilder().aggregation(AggregationBuilders.terms("t").script(script()))
+                    agg(AggregationBuilders.terms("t").script(script()))
                 ),
-                new Refusal(
-                    "max aggregation script",
-                    "script in aggregation [max]",
-                    new SearchSourceBuilder().aggregation(AggregationBuilders.max("m").script(script()))
-                ),
-                new Refusal(
-                    "avg aggregation script",
-                    "script in aggregation [avg]",
-                    new SearchSourceBuilder().aggregation(AggregationBuilders.avg("a").script(script()))
-                ),
+                new Refusal("max aggregation script", "script in aggregation [max]", agg(AggregationBuilders.max("m").script(script()))),
+                new Refusal("avg aggregation script", "script in aggregation [avg]", agg(AggregationBuilders.avg("a").script(script()))),
                 new Refusal(
                     "date_histogram script",
                     "script in aggregation [date_histogram]",
-                    new SearchSourceBuilder()
-                        .aggregation(AggregationBuilders.dateHistogram("d").script(script()).fixedInterval(DateHistogramInterval.HOUR))
+                    agg(AggregationBuilders.dateHistogram("d").script(script()).fixedInterval(DateHistogramInterval.HOUR))
                 ),
                 new Refusal(
                     "composite",
                     "aggregation [composite]",
-                    new SearchSourceBuilder()
-                        .aggregation(AggregationBuilders.composite("c", List.of(new TermsValuesSourceBuilder("t").script(script()))))
+                    agg(AggregationBuilders.composite("c", List.of(new TermsValuesSourceBuilder("t").script(script()))))
                 ),
                 new Refusal(
                     "top_hits highlighter",
                     "top_hits with a highlighter",
-                    new SearchSourceBuilder()
-                        .aggregation(
-                            AggregationBuilders.topHits("h").highlighter(new HighlightBuilder().highlightQuery(lookup("detector_id")))
-                        )
+                    agg(AggregationBuilders.topHits("h").highlighter(new HighlightBuilder().highlightQuery(lookup("detector_id"))))
                 ),
                 new Refusal(
                     "top_hits script_fields",
                     "top_hits with script_fields",
-                    new SearchSourceBuilder().aggregation(AggregationBuilders.topHits("h").scriptField("s", script()))
+                    agg(AggregationBuilders.topHits("h").scriptField("s", script()))
                 ),
                 new Refusal(
                     "top_hits nested sort",
                     "sort [field_sort]",
-                    new SearchSourceBuilder()
-                        .aggregation(
-                            AggregationBuilders
-                                .topHits("h")
-                                .sort(
-                                    SortBuilders
-                                        .fieldSort("entity.value")
-                                        .setNestedSort(new NestedSortBuilder("entity").setFilter(lookup("entity.value")))
-                                )
-                        )
+                    agg(
+                        AggregationBuilders
+                            .topHits("h")
+                            .sort(
+                                SortBuilders
+                                    .fieldSort("entity.value")
+                                    .setNestedSort(new NestedSortBuilder("entity").setFilter(lookup("entity.value")))
+                            )
+                    )
                 ),
                 new Refusal(
                     "top_hits script sort",
                     "sort [_script]",
-                    new SearchSourceBuilder()
-                        .aggregation(
-                            AggregationBuilders
-                                .topHits("h")
-                                .sort(SortBuilders.scriptSort(script(), ScriptSortBuilder.ScriptSortType.NUMBER))
-                        )
+                    agg(AggregationBuilders.topHits("h").sort(SortBuilders.scriptSort(script(), ScriptSortBuilder.ScriptSortType.NUMBER)))
                 ),
                 new Refusal(
                     "nested sort filter",
@@ -409,7 +388,7 @@ public class PluginIndexSearchCheckTests extends OpenSearchTestCase {
                         )
                 )
             );
-        assertRefusals(refusals, 22);
+        assertRefusals(refusals);
     }
 
     /** Top-level parts outside the allowlist, including an inline search pipeline, are refused by name. */
@@ -444,7 +423,7 @@ public class PluginIndexSearchCheckTests extends OpenSearchTestCase {
                 new Refusal("profile", "source field [profile]", new SearchSourceBuilder().profile(true)),
                 new Refusal("derived", "source field [derived]", new SearchSourceBuilder().derivedField("d", "keyword", script()))
             );
-        assertRefusals(refusals, 12);
+        assertRefusals(refusals);
     }
 
     /**
@@ -454,8 +433,8 @@ public class PluginIndexSearchCheckTests extends OpenSearchTestCase {
      */
     public void testTheSourceKeysAreTheReviewedOnes() throws IllegalAccessException {
         Set<String> keys = new TreeSet<>();
-        for (java.lang.reflect.Field field : SearchSourceBuilder.class.getFields()) {
-            if (java.lang.reflect.Modifier.isStatic(field.getModifiers()) && field.getType() == ParseField.class) {
+        for (Field field : SearchSourceBuilder.class.getFields()) {
+            if (Modifier.isStatic(field.getModifiers()) && field.getType() == ParseField.class) {
                 keys.add(((ParseField) field.get(null)).getPreferredName());
             }
         }

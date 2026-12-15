@@ -12,9 +12,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
+import org.apache.hc.core5.http.Header;
 import org.apache.hc.core5.http.HttpHeaders;
 import org.apache.hc.core5.http.HttpHost;
-import org.apache.hc.core5.http.io.entity.EntityUtils;
 import org.apache.hc.core5.http.message.BasicHeader;
 import org.junit.After;
 import org.junit.Before;
@@ -39,6 +39,7 @@ public class SecureSearchScopeIT extends AnomalyDetectorRestTestCase {
     private static final String CALLER_ROLE = "search_scope_caller_role";
     private static final String RESULT_PREFIX = "opensearch-ad-plugin-result-scope";
     private static final String LOOKUP_REFUSED = "terms query with a lookup";
+    private static final List<Header> KIBANA = ImmutableList.of(new BasicHeader(HttpHeaders.USER_AGENT, "Kibana"));
 
     private RestClient callerClient;
     private String otherIndex;
@@ -79,7 +80,7 @@ public class SecureSearchScopeIT extends AnomalyDetectorRestTestCase {
                             + "\"fls\":[\"~error\"],\"masked_fields\":[\"model_id\"],"
                             + "\"allowed_actions\":[\"indices:data/read*\",\"indices:admin/mappings/get\",\"indices_monitor\"]}]}"
                     ),
-                ImmutableList.of(new BasicHeader(HttpHeaders.USER_AGENT, "Kibana"))
+                KIBANA
             );
         String password = generatePassword(CALLER);
         createUser(CALLER, password, new ArrayList<>());
@@ -102,26 +103,15 @@ public class SecureSearchScopeIT extends AnomalyDetectorRestTestCase {
         } catch (ResponseException e) {
             // setUp failed before the user was created
         }
-        for (String path : new String[] {
-            "/_opendistro/_security/api/rolesmapping/" + CALLER_ROLE,
-            "/_opendistro/_security/api/roles/" + CALLER_ROLE }) {
-            try {
-                EntityUtils
-                    .consume(
-                        TestHelpers
-                            .makeRequest(
-                                client(),
-                                "DELETE",
-                                path,
-                                null,
-                                "",
-                                ImmutableList.of(new BasicHeader(HttpHeaders.USER_AGENT, "Kibana"))
-                            )
-                            .getEntity()
-                    );
-            } catch (ResponseException e) {
-                // not created
-            }
+        try {
+            deleteRoleMapping(CALLER_ROLE);
+        } catch (ResponseException e) {
+            // setUp failed before the role mapping was created
+        }
+        try {
+            deleteRole(CALLER_ROLE);
+        } catch (ResponseException e) {
+            // setUp failed before the role was created
         }
     }
 
@@ -213,27 +203,18 @@ public class SecureSearchScopeIT extends AnomalyDetectorRestTestCase {
         String resultIndex = RESULT_PREFIX + System.nanoTime();
         createDetector(resultIndex);
         for (String detector : new String[] { "visible", "hidden" }) {
-            TestHelpers
-                .makeRequest(
-                    client(),
-                    "POST",
-                    "/" + resultIndex + "/_doc?refresh=true",
-                    ImmutableMap.of(),
-                    TestHelpers
-                        .toHttpEntity(
-                            String
-                                .format(
-                                    Locale.ROOT,
-                                    "{\"detector_id\":\"%s\",\"anomaly_grade\":0.5,\"error\":\"e-%s\",\"model_id\":\"m-%s\","
-                                        + "\"execution_end_time\":%d}",
-                                    detector,
-                                    detector,
-                                    detector,
-                                    System.currentTimeMillis()
-                                )
-                        ),
-                    null
-                );
+            post(
+                "/" + resultIndex + "/_doc?refresh=true",
+                String
+                    .format(
+                        Locale.ROOT,
+                        "{\"detector_id\":\"%s\",\"anomaly_grade\":0.5,\"error\":\"e-%s\",\"model_id\":\"m-%s\",\"execution_end_time\":%d}",
+                        detector,
+                        detector,
+                        detector,
+                        System.currentTimeMillis()
+                    )
+            );
         }
 
         Response response = TestHelpers
@@ -271,15 +252,7 @@ public class SecureSearchScopeIT extends AnomalyDetectorRestTestCase {
                 .append("{\"index\":{}}\n")
                 .append(String.format(Locale.ROOT, "{\"timestamp\":%d,\"value\":%d,\"host\":\"h%d\"}\n", now - i * 600_000L, i % 7, i % 2));
         }
-        TestHelpers
-            .makeRequest(
-                client(),
-                "POST",
-                "/" + forecastSource + "/_bulk?refresh=true",
-                ImmutableMap.of(),
-                TestHelpers.toHttpEntity(bulk.toString()),
-                null
-            );
+        post("/" + forecastSource + "/_bulk?refresh=true", bulk.toString());
         String forecaster = String
             .format(
                 Locale.ROOT,
@@ -292,15 +265,7 @@ public class SecureSearchScopeIT extends AnomalyDetectorRestTestCase {
                 System.nanoTime(),
                 forecastSource
             );
-        Response created = TestHelpers
-            .makeRequest(
-                client(),
-                "POST",
-                TimeSeriesAnalyticsPlugin.FORECAST_FORECASTERS_URI + "?refresh=true",
-                ImmutableMap.of(),
-                TestHelpers.toHttpEntity(forecaster),
-                null
-            );
+        Response created = post(TimeSeriesAnalyticsPlugin.FORECAST_FORECASTERS_URI + "?refresh=true", forecaster);
         String forecasterId = (String) entityAsMap(created).get("_id");
         assertNotNull(forecasterId);
         // A forecast result index makes the search reach a shard.
@@ -332,6 +297,10 @@ public class SecureSearchScopeIT extends AnomalyDetectorRestTestCase {
         TestHelpers.makeRequest(client(), "PUT", path, ImmutableMap.of(), TestHelpers.toHttpEntity(body), null);
     }
 
+    private Response post(String path, String body) throws IOException {
+        return TestHelpers.makeRequest(client(), "POST", path, ImmutableMap.of(), TestHelpers.toHttpEntity(body), null);
+    }
+
     private void createDetector(String resultIndex) throws IOException {
         String detector = String
             .format(
@@ -345,15 +314,6 @@ public class SecureSearchScopeIT extends AnomalyDetectorRestTestCase {
                 sourceIndex,
                 resultIndex == null ? "" : ",\"result_index\":\"" + resultIndex + "\""
             );
-        Response response = TestHelpers
-            .makeRequest(
-                client(),
-                "POST",
-                TimeSeriesAnalyticsPlugin.AD_BASE_DETECTORS_URI + "?refresh=true",
-                ImmutableMap.of(),
-                TestHelpers.toHttpEntity(detector),
-                null
-            );
-        assertNotNull(entityAsMap(response).get("_id"));
+        assertNotNull(entityAsMap(post(TimeSeriesAnalyticsPlugin.AD_BASE_DETECTORS_URI + "?refresh=true", detector)).get("_id"));
     }
 }

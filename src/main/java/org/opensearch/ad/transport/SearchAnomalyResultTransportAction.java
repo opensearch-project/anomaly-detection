@@ -39,6 +39,7 @@ import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.query.MatchAllQueryBuilder;
 import org.opensearch.search.SearchService;
@@ -49,6 +50,7 @@ import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.tasks.Task;
 import org.opensearch.timeseries.util.PluginClient;
+import org.opensearch.timeseries.util.PluginIndices;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
 
@@ -64,6 +66,7 @@ public class SearchAnomalyResultTransportAction extends HandledTransportAction<S
     private final Client client;
     private final PluginClient pluginClient;
     private final SearchService searchService;
+    private final NamedWriteableRegistry namedWriteableRegistry;
 
     @Inject
     public SearchAnomalyResultTransportAction(
@@ -74,7 +77,8 @@ public class SearchAnomalyResultTransportAction extends HandledTransportAction<S
         IndexNameExpressionResolver indexNameExpressionResolver,
         Client client,
         PluginClient pluginClient,
-        SearchService searchService
+        SearchService searchService,
+        NamedWriteableRegistry namedWriteableRegistry
     ) {
         super(SearchAnomalyResultAction.NAME, transportService, actionFilters, SearchRequest::new);
         this.searchHandler = searchHandler;
@@ -83,6 +87,7 @@ public class SearchAnomalyResultTransportAction extends HandledTransportAction<S
         this.client = client;
         this.pluginClient = pluginClient;
         this.searchService = searchService;
+        this.namedWriteableRegistry = namedWriteableRegistry;
     }
 
     @VisibleForTesting
@@ -105,12 +110,8 @@ public class SearchAnomalyResultTransportAction extends HandledTransportAction<S
 
     @VisibleForTesting
     void calculateCustomResultIndices(Set<String> customResultIndices, String[] indices) {
-        // The plugin resolves the names only to find custom result indices, so the caller gets no system index access warning.
-        String[] concreteIndices = indexNameExpressionResolver
-            .concreteIndexNamesWithSystemIndexAccess(
-                clusterService.state(),
-                new SearchRequest(indices).indicesOptions(IndicesOptions.lenientExpandOpen())
-            );
+        String[] concreteIndices = PluginIndices
+            .concreteIndices(clusterService.state(), indexNameExpressionResolver, indices, IndicesOptions.lenientExpandOpen());
         // If concreteIndices is null or empty, don't throw exception. Detector list page will search both
         // default and custom result indices to get anomaly of last 24 hours. If throw exception, detector
         // list page will throw error and won't show any detector.
@@ -154,7 +155,7 @@ public class SearchAnomalyResultTransportAction extends HandledTransportAction<S
         List<StringTerms.Bucket> buckets = resultIndicesAgg.getBuckets();
         Set<String> resultIndicesOfDetector = new HashSet<>();
         if (buckets == null) {
-            searchDefaultResultIndex(request, listener);
+            searchResultIndices(request, listener);
             return;
         }
         buckets.stream().forEach(b -> resultIndicesOfDetector.add(b.getKeyAsString()));
@@ -165,16 +166,16 @@ public class SearchAnomalyResultTransportAction extends HandledTransportAction<S
         }
         if (targetIndices.size() == 0) {
             // No custom result indices used by detectors, just search default result index
-            searchDefaultResultIndex(request, listener);
+            searchResultIndices(request, listener);
             return;
         }
     }
 
     /**
-     * Searches the indices of the request when no custom result index of a detector is found. When the request names
-     * the default result indices and other indices, each group is searched by the client that its indices take.
+     * Searches the indices of the request. When the request names the default result indices and other indices, each
+     * group is searched by the client that its indices take, and the responses are merged.
      */
-    private void searchDefaultResultIndex(SearchRequest request, ActionListener<SearchResponse> listener) {
+    private void searchResultIndices(SearchRequest request, ActionListener<SearchResponse> listener) {
         String[] indices = request.indices() == null ? new String[0] : request.indices();
         List<String> otherIndices = Arrays.stream(indices).filter(index -> ALL_AD_RESULTS_INDEX_PATTERN.equals(index) == false).toList();
         if (otherIndices.isEmpty() || otherIndices.size() == indices.length) {
@@ -240,13 +241,8 @@ public class SearchAnomalyResultTransportAction extends HandledTransportAction<S
             listener.onFailure(new IllegalArgumentException("No readable custom result indices found"));
             return;
         }
-        List<String> customIndices = readableIndices.stream().filter(index -> ALL_AD_RESULTS_INDEX_PATTERN.equals(index) == false).toList();
-        if (customIndices.isEmpty() || customIndices.size() == readableIndices.size()) {
-            request.indices(readableIndices.toArray(new String[0]));
-            searchHandler.searchCallerSource(request, ADCommonName.AD_RESOURCE_TYPE, listener);
-            return;
-        }
-        searchDefaultAndCustomResultIndices(request, customIndices, listener);
+        request.indices(readableIndices.toArray(new String[0]));
+        searchResultIndices(request, listener);
     }
 
     /**
@@ -260,42 +256,31 @@ public class SearchAnomalyResultTransportAction extends HandledTransportAction<S
         ActionListener<SearchResponse> listener
     ) {
         SearchSourceBuilder source = request.source();
-        if (source != null && source.collapse() != null) {
-            listener.onFailure(new IllegalArgumentException("Collapse is not accepted in a search of default and custom result indices"));
+        Optional<String> refused = ResultSearchMerger.refusedPart(source);
+        if (refused.isPresent()) {
+            listener.onFailure(new IllegalArgumentException(refused.get()));
             return;
         }
-        Optional<String> refusedAggregation = ResultSearchMerger.refusedAggregation(source);
-        if (refusedAggregation.isPresent()) {
-            listener
-                .onFailure(
-                    new IllegalArgumentException(
-                        "The "
-                            + refusedAggregation.get()
-                            + " is not accepted in a search of default and custom result indices, because the results of the two"
-                            + " groups cannot be merged for it"
-                    )
-                );
+        SearchRequest defaultRequest;
+        SearchRequest customRequest;
+        try {
+            defaultRequest = new SearchRequest(request)
+                .indices(ALL_AD_RESULTS_INDEX_PATTERN)
+                .source(ResultSearchMerger.groupSource(source, namedWriteableRegistry));
+            customRequest = new SearchRequest(request)
+                .indices(customIndices.toArray(new String[0]))
+                .source(ResultSearchMerger.groupSource(source, namedWriteableRegistry));
+        } catch (RuntimeException e) {
+            listener.onFailure(e);
             return;
         }
-        SearchRequest defaultRequest = new SearchRequest(request)
-            .indices(ALL_AD_RESULTS_INDEX_PATTERN)
-            .source(ResultSearchMerger.groupSource(source));
-        SearchRequest customRequest = new SearchRequest(request)
-            .indices(customIndices.toArray(new String[0]))
-            .source(ResultSearchMerger.groupSource(source));
-        // The two searches run one after the other because a backend role filter is added to the shared query.
+        // The custom group runs after the default group returns.
         searchHandler.searchCallerSource(defaultRequest, ADCommonName.AD_RESOURCE_TYPE, ActionListener.wrap(defaultResponse -> {
-            ActionListener<SearchResponse> mergeListener = ActionListener.wrap(customResponse -> {
-                SearchResponse merged;
-                try {
-                    merged = ResultSearchMerger
-                        .merge(source, defaultResponse, customResponse, searchService.aggReduceContextBuilder(customRequest.source()));
-                } catch (RuntimeException e) {
-                    listener.onFailure(e);
-                    return;
-                }
-                listener.onResponse(merged);
-            }, listener::onFailure);
+            ActionListener<SearchResponse> mergeListener = ActionListener
+                .wrap(
+                    customResponse -> respondMerged(source, defaultResponse, customResponse, customRequest, listener),
+                    listener::onFailure
+                );
             searchHandler
                 .searchCallerSource(customRequest, ADCommonName.AD_RESOURCE_TYPE, ActionListener.wrap(mergeListener::onResponse, e -> {
                     if (ExceptionsHelper.status(e) == RestStatus.FORBIDDEN) {
@@ -307,6 +292,25 @@ public class SearchAnomalyResultTransportAction extends HandledTransportAction<S
                     }
                 }));
         }, listener::onFailure));
+    }
+
+    /** Merges the two group responses and notifies the listener once, with the merged response or the merge failure. */
+    private void respondMerged(
+        SearchSourceBuilder source,
+        SearchResponse defaultResponse,
+        SearchResponse customResponse,
+        SearchRequest customRequest,
+        ActionListener<SearchResponse> listener
+    ) {
+        SearchResponse merged;
+        try {
+            merged = ResultSearchMerger
+                .merge(source, defaultResponse, customResponse, searchService.aggReduceContextBuilder(customRequest.source()));
+        } catch (RuntimeException e) {
+            listener.onFailure(e);
+            return;
+        }
+        listener.onResponse(merged);
     }
 
     @VisibleForTesting

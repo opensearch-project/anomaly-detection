@@ -14,20 +14,16 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.opensearch.ad.settings.AnomalyDetectorSettings.AD_FILTER_BY_BACKEND_ROLES;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 
 import org.mockito.ArgumentCaptor;
-import org.opensearch.Version;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.ad.constant.ADCommonName;
 import org.opensearch.ad.indices.ADIndexManagement;
-import org.opensearch.cluster.ClusterName;
-import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.AliasMetadata;
-import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
-import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.logging.HeaderWarning;
 import org.opensearch.common.settings.ClusterSettings;
@@ -65,16 +61,17 @@ public class DeleteAnomalyResultsQueryCheckTests extends OpenSearchTestCase {
         when(threadPool.getThreadContext()).thenReturn(threadContext);
         ClusterService clusterService = mock(ClusterService.class);
         when(clusterService.getClusterSettings()).thenReturn(new ClusterSettings(Settings.EMPTY, Set.of(AD_FILTER_BY_BACKEND_ROLES)));
-        Metadata metadata = Metadata
-            .builder()
-            .put(
-                index(".opendistro-anomaly-results-history-2026.12.12-1", true)
-                    .putAlias(AliasMetadata.builder(ADCommonName.ANOMALY_RESULT_INDEX_ALIAS))
-            )
-            .put(index(ADCommonName.CONFIG_INDEX, true))
-            .put(index("user-data", false))
-            .build();
-        when(clusterService.state()).thenReturn(ClusterState.builder(new ClusterName("test")).metadata(metadata).build());
+        when(clusterService.state())
+            .thenReturn(
+                TestHelpers
+                    .clusterStateWith(
+                        TestHelpers
+                            .indexMetadata(".opendistro-anomaly-results-history-2026.12.12-1", true)
+                            .putAlias(AliasMetadata.builder(ADCommonName.ANOMALY_RESULT_INDEX_ALIAS)),
+                        TestHelpers.indexMetadata(ADCommonName.CONFIG_INDEX, true),
+                        TestHelpers.indexMetadata("user-data", false)
+                    )
+            );
         action = new DeleteAnomalyResultsTransportAction(
             mock(TransportService.class),
             mock(ActionFilters.class),
@@ -86,22 +83,8 @@ public class DeleteAnomalyResultsQueryCheckTests extends OpenSearchTestCase {
         );
     }
 
-    private static IndexMetadata.Builder index(String name, boolean system) {
-        return IndexMetadata
-            .builder(name)
-            .settings(Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT))
-            .numberOfShards(1)
-            .numberOfReplicas(0)
-            .system(system);
-    }
-
-    @SuppressWarnings("unchecked")
     private Exception failureOf(DeleteByQueryRequest request) {
-        ActionListener<BulkByScrollResponse> listener = mock(ActionListener.class);
-        action.doExecute(null, request, listener);
-        ArgumentCaptor<Exception> failure = ArgumentCaptor.forClass(Exception.class);
-        verify(listener).onFailure(failure.capture());
-        return failure.getValue();
+        return TestHelpers.<BulkByScrollResponse>failureOf(listener -> action.doExecute(null, request, listener));
     }
 
     public void testQueriesThatReadOtherDocumentsAreRefused() {
@@ -114,7 +97,8 @@ public class DeleteAnomalyResultsQueryCheckTests extends OpenSearchTestCase {
             );
         for (QueryBuilder query : refused) {
             DeleteByQueryRequest request = new DeleteByQueryRequest(ADIndexManagement.ALL_AD_RESULTS_INDEX_PATTERN).setQuery(query);
-            assertTrue(failureOf(request).getMessage(), failureOf(request).getMessage().contains("is not accepted"));
+            String message = failureOf(request).getMessage();
+            assertTrue(message, message.contains("is not accepted"));
         }
         verify(client, never()).execute(any(), any(), any());
     }
@@ -129,10 +113,7 @@ public class DeleteAnomalyResultsQueryCheckTests extends OpenSearchTestCase {
                 new String[] { ADIndexManagement.ALL_AD_RESULTS_INDEX_PATTERN, "user-data" }
             )) {
             DeleteByQueryRequest request = new DeleteByQueryRequest(indices).setQuery(QueryBuilders.matchAllQuery());
-            assertTrue(
-                java.util.Arrays.toString(indices),
-                failureOf(request).getMessage().contains("accepts only the default result indices")
-            );
+            assertTrue(Arrays.toString(indices), failureOf(request).getMessage().contains("accepts only the default result indices"));
         }
         verify(client, never()).execute(any(), any(), any());
     }

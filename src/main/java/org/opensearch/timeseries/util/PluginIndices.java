@@ -7,14 +7,21 @@ package org.opensearch.timeseries.util;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.support.IndicesOptions;
+import org.opensearch.ad.constant.ADCommonName;
+import org.opensearch.ad.indices.ADIndexManagement;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.common.regex.Regex;
+import org.opensearch.forecast.constant.ForecastCommonName;
+import org.opensearch.timeseries.constant.CommonName;
 
 /**
  * Finds whether the indices of a request are system indices that this plugin registers. Names, aliases and patterns are
@@ -32,6 +39,22 @@ public final class PluginIndices {
         MIXED
     }
 
+    /** The system index names and patterns that this plugin registers, with their descriptions, in a fixed order. */
+    public static final Map<String, String> SYSTEM_INDICES;
+
+    static {
+        Map<String, String> systemIndices = new LinkedHashMap<>();
+        systemIndices.put(ADCommonName.CONFIG_INDEX, "Anomaly detection config index");
+        systemIndices.put(ForecastCommonName.CONFIG_INDEX, "Forecasting config index");
+        systemIndices.put(ADIndexManagement.ALL_AD_RESULTS_INDEX_PATTERN, "AD result index pattern");
+        systemIndices.put(ADCommonName.CHECKPOINT_INDEX_NAME, "AD Checkpoints index");
+        systemIndices.put(ADCommonName.DETECTION_STATE_INDEX, "AD State index");
+        systemIndices.put(ForecastCommonName.FORECAST_CHECKPOINT_INDEX_NAME, "Forecast Checkpoints index");
+        systemIndices.put(ForecastCommonName.FORECAST_STATE_INDEX, "Forecast state index");
+        systemIndices.put(CommonName.JOB_INDEX, "Time Series Analytics job index");
+        SYSTEM_INDICES = Collections.unmodifiableMap(systemIndices);
+    }
+
     /** Expands every name a search can read, including closed and hidden indices and data streams. */
     private static final IndicesOptions ALL_INDICES = IndicesOptions.lenientExpandHidden();
 
@@ -47,7 +70,7 @@ public final class PluginIndices {
      * @return the scope; when nothing resolves, {@link Scope#PLUGIN} only if every expression is a plugin index name
      */
     public static Scope scope(ClusterState state, IndexNameExpressionResolver resolver, String[] expressions, Collection<String> patterns) {
-        String[] concrete = concreteIndices(state, resolver, expressions);
+        String[] concrete = concreteIndices(state, resolver, expressions, ALL_INDICES);
         if (concrete.length == 0) {
             boolean named = expressions != null
                 && expressions.length > 0
@@ -64,37 +87,22 @@ public final class PluginIndices {
     }
 
     /**
-     * Resolves index expressions to the concrete indices that a search of them can read.
+     * Resolves index expressions to concrete index names with the given options. The plugin uses the names for its own
+     * checks, so the resolution adds no system index access warning to the caller's context.
      *
      * @param state cluster state that resolves the expressions
      * @param resolver resolver of index expressions
      * @param expressions index names, aliases or patterns; null or empty means all indices
+     * @param options how the expressions expand
      * @return the concrete index names
      */
-    public static String[] concreteIndices(ClusterState state, IndexNameExpressionResolver resolver, String[] expressions) {
-        return concreteIndices(state, resolver, expressions, ALL_INDICES);
-    }
-
-    /**
-     * Resolves index expressions to the open concrete indices, including hidden ones, that a search runs on.
-     *
-     * @param state cluster state that resolves the expressions
-     * @param resolver resolver of index expressions
-     * @param expressions index names, aliases or patterns; null or empty means all indices
-     * @return the open concrete index names
-     */
-    public static String[] openIndices(ClusterState state, IndexNameExpressionResolver resolver, String[] expressions) {
-        return concreteIndices(state, resolver, expressions, IndicesOptions.lenientExpandOpenHidden());
-    }
-
-    private static String[] concreteIndices(
+    public static String[] concreteIndices(
         ClusterState state,
         IndexNameExpressionResolver resolver,
         String[] expressions,
         IndicesOptions options
     ) {
         String[] names = expressions == null || expressions.length == 0 ? new String[] { Metadata.ALL } : expressions;
-        // The plugin resolves the names for its own check, so the caller gets no system index access warning.
         return resolver.concreteIndexNamesWithSystemIndexAccess(state, new SearchRequest(names).indicesOptions(options));
     }
 

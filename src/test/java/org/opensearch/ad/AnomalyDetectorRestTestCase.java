@@ -566,6 +566,18 @@ public abstract class AnomalyDetectorRestTestCase extends ODFERestTestCase {
             );
     }
 
+    public Response deleteRole(String role) throws IOException {
+        return TestHelpers
+            .makeRequest(
+                client(),
+                "DELETE",
+                "/_opendistro/_security/api/roles/" + role,
+                null,
+                "",
+                ImmutableList.of(new BasicHeader(HttpHeaders.USER_AGENT, "Kibana"))
+            );
+    }
+
     public Response enableFilterBy() throws IOException {
         return TestHelpers
             .makeRequest(
