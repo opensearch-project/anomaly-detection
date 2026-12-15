@@ -408,6 +408,7 @@ integTest {
             excludeTestsMatching "org.opensearch.ad.rest.SecureADRestIT"
             excludeTestsMatching "org.opensearch.forecast.rest.SecureForecastRestIT"
             excludeTestsMatching "org.opensearch.ad.rest.SecureADCallerIndexAccessIT"
+            excludeTestsMatching "org.opensearch.ad.rest.SecureSearchScopeIT"
             excludeTestsMatching "org.opensearch.forecast.rest.SecureForecastRunOnceIndexAccessIT"
         }
     }
@@ -790,6 +791,7 @@ task integTestRemote(type: Test) {
             excludeTestsMatching "org.opensearch.ad.rest.SecureADRestIT"
             excludeTestsMatching "org.opensearch.forecast.rest.SecureForecastRestIT"
             excludeTestsMatching "org.opensearch.ad.rest.SecureADCallerIndexAccessIT"
+            excludeTestsMatching "org.opensearch.ad.rest.SecureSearchScopeIT"
             excludeTestsMatching "org.opensearch.forecast.rest.SecureForecastRunOnceIndexAccessIT"
         }
     }

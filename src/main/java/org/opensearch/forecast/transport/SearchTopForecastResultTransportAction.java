@@ -32,10 +32,12 @@ import org.opensearch.ResourceNotFoundException;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.ActionFilters;
+import org.opensearch.action.support.ContextPreservingActionListener;
 import org.opensearch.action.support.GroupedActionListener;
 import org.opensearch.action.support.HandledTransportAction;
 import org.opensearch.cluster.routing.Preference;
 import org.opensearch.common.inject.Inject;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.rest.RestStatus;
@@ -126,7 +128,7 @@ public class SearchTopForecastResultTransportAction extends
             null
         );
 
-        client.execute(GetForecasterAction.INSTANCE, getForecasterRequest, ActionListener.wrap(getForecasterResponse -> {
+        ActionListener<GetForecasterResponse> onForecaster = ActionListener.wrap(getForecasterResponse -> {
             // Make sure forecaster exists
             if (getForecasterResponse.getForecaster() == null) {
                 throw new IllegalArgumentException(String.format(Locale.ROOT, "No forecaster found with ID %s", request.getForecasterId()));
@@ -385,17 +387,11 @@ public class SearchTopForecastResultTransportAction extends
                 searchRequest.indices(forecaster.getCustomResultIndexPattern());
             }
 
-            // Utilizing the existing search() from SearchHandler to handle security
-            // permissions. Both user role
-            // and backend role filtering is handled in there, and any error will be
-            // propagated up and
-            // returned as a failure in this Listener.
-            // This same method is used for security handling for the search results action.
-            // Since this action
-            // is doing fundamentally the same thing, we can reuse the security logic here.
+            // The query holds the caller's filter query and subaggregations, and the forecast result indices are not
+            // system indices of this plugin, so the search runs as the caller.
             logger.debug("top forecast request:" + searchRequest);
             searchHandler
-                .search(
+                .searchCallerSource(
                     searchRequest,
                     ForecastCommonName.FORECAST_RESOURCE_TYPE,
                     onSearchResponse(request, categoryFields, forecaster, listener)
@@ -403,7 +399,15 @@ public class SearchTopForecastResultTransportAction extends
         }, exception -> {
             logger.error("Failed to get top forecast results", exception);
             listener.onFailure(exception);
-        }));
+        });
+        // The result search runs as the caller, so the response of the config read is handled in the caller's context.
+        ThreadContext threadContext = client.threadPool().getThreadContext();
+        client
+            .execute(
+                GetForecasterAction.INSTANCE,
+                getForecasterRequest,
+                new ContextPreservingActionListener<>(threadContext.newRestorableContext(false), onForecaster)
+            );
 
     }
 
@@ -578,7 +582,7 @@ public class SearchTopForecastResultTransportAction extends
             }
         }, e -> listener.onFailure(new IllegalArgumentException(failure, e)));
 
-        searchHandler.search(searchRequest, ForecastCommonName.FORECAST_RESOURCE_TYPE, searchResponseListener);
+        searchHandler.searchCallerSource(searchRequest, ForecastCommonName.FORECAST_RESOURCE_TYPE, searchResponseListener);
     }
 
     private Map<String, Object> convertMap(Map<String, String> stringMap) {

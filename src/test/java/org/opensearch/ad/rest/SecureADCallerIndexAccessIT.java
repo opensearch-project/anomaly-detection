@@ -97,8 +97,10 @@ public class SecureADCallerIndexAccessIT extends AnomalyDetectorRestTestCase {
         }
         deleteUser(OWNER);
         deleteUser(CALLER);
-        deleteRole(OWNER_ROLE);
-        deleteRole(CALLER_ROLE);
+        for (String role : new String[] { OWNER_ROLE, CALLER_ROLE }) {
+            EntityUtils.consume(deleteRoleMapping(role).getEntity());
+            EntityUtils.consume(deleteRole(role).getEntity());
+        }
     }
 
     private void createSourceIndex(String index) throws IOException {
@@ -345,13 +347,5 @@ public class SecureADCallerIndexAccessIT extends AnomalyDetectorRestTestCase {
                     ),
                 ImmutableList.of(new BasicHeader(HttpHeaders.USER_AGENT, "Kibana"))
             );
-    }
-
-    private void deleteRole(String role) throws IOException {
-        for (String path : new String[] { "/_opendistro/_security/api/rolesmapping/" + role, "/_opendistro/_security/api/roles/" + role }) {
-            Response response = TestHelpers
-                .makeRequest(client(), "DELETE", path, null, "", ImmutableList.of(new BasicHeader(HttpHeaders.USER_AGENT, "Kibana")));
-            EntityUtils.consume(response.getEntity());
-        }
     }
 }

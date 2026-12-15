@@ -13,13 +13,7 @@ package org.opensearch.timeseries;
 
 import static java.util.Collections.unmodifiableList;
 import static org.opensearch.ad.constant.ADCommonName.ANOMALY_RESULT_INDEX_ALIAS;
-import static org.opensearch.ad.constant.ADCommonName.CHECKPOINT_INDEX_NAME;
-import static org.opensearch.ad.constant.ADCommonName.DETECTION_STATE_INDEX;
-import static org.opensearch.ad.indices.ADIndexManagement.ALL_AD_RESULTS_INDEX_PATTERN;
 import static org.opensearch.ad.settings.AnomalyDetectorSettings.AD_COOLDOWN_MINUTES;
-import static org.opensearch.forecast.constant.ForecastCommonName.FORECAST_CHECKPOINT_INDEX_NAME;
-import static org.opensearch.forecast.constant.ForecastCommonName.FORECAST_STATE_INDEX;
-import static org.opensearch.timeseries.constant.CommonName.JOB_INDEX;
 
 import java.time.Clock;
 import java.util.ArrayList;
@@ -312,6 +306,7 @@ import org.opensearch.timeseries.util.ClientUtil;
 import org.opensearch.timeseries.util.DiscoveryNodeFilterer;
 import org.opensearch.timeseries.util.IndexUtils;
 import org.opensearch.timeseries.util.PluginClient;
+import org.opensearch.timeseries.util.PluginIndices;
 import org.opensearch.timeseries.util.SecurityClientUtil;
 import org.opensearch.transport.client.Client;
 import org.opensearch.watcher.ResourceWatcherService;
@@ -962,7 +957,7 @@ public class TimeSeriesAnalyticsPlugin extends Plugin
                 AnomalyDetectorSettings.AD_MAX_RETRY_FOR_BACKOFF
             );
 
-        ADSearchHandler adSearchHandler = new ADSearchHandler(settings, clusterService, client, pluginClient);
+        ADSearchHandler adSearchHandler = new ADSearchHandler(settings, clusterService, client, pluginClient, indexNameExpressionResolver);
 
         ResultBulkIndexingHandler<AnomalyResult, ADIndex, ADIndexManagement> anomalyResultHandler = new ResultBulkIndexingHandler<>(
             client,
@@ -1360,7 +1355,13 @@ public class TimeSeriesAnalyticsPlugin extends Plugin
             TimeSeriesSettings.NUM_MIN_SAMPLES
         );
 
-        ForecastSearchHandler forecastSearchHandler = new ForecastSearchHandler(settings, clusterService, client, pluginClient);
+        ForecastSearchHandler forecastSearchHandler = new ForecastSearchHandler(
+            settings,
+            clusterService,
+            client,
+            pluginClient,
+            indexNameExpressionResolver
+        );
 
         forecastIndexJobActionHandler = new ForecastIndexJobActionHandler(
             client,
@@ -1758,14 +1759,8 @@ public class TimeSeriesAnalyticsPlugin extends Plugin
     @Override
     public Collection<SystemIndexDescriptor> getSystemIndexDescriptors(Settings settings) {
         List<SystemIndexDescriptor> systemIndexDescriptors = new ArrayList<>();
-        systemIndexDescriptors.add(new SystemIndexDescriptor(ADCommonName.CONFIG_INDEX, "Anomaly detection config index"));
-        systemIndexDescriptors.add(new SystemIndexDescriptor(ForecastCommonName.CONFIG_INDEX, "Forecasting config index"));
-        systemIndexDescriptors.add(new SystemIndexDescriptor(ALL_AD_RESULTS_INDEX_PATTERN, "AD result index pattern"));
-        systemIndexDescriptors.add(new SystemIndexDescriptor(CHECKPOINT_INDEX_NAME, "AD Checkpoints index"));
-        systemIndexDescriptors.add(new SystemIndexDescriptor(DETECTION_STATE_INDEX, "AD State index"));
-        systemIndexDescriptors.add(new SystemIndexDescriptor(FORECAST_CHECKPOINT_INDEX_NAME, "Forecast Checkpoints index"));
-        systemIndexDescriptors.add(new SystemIndexDescriptor(FORECAST_STATE_INDEX, "Forecast state index"));
-        systemIndexDescriptors.add(new SystemIndexDescriptor(JOB_INDEX, "Time Series Analytics job index"));
+        PluginIndices.SYSTEM_INDICES
+            .forEach((pattern, description) -> systemIndexDescriptors.add(new SystemIndexDescriptor(pattern, description)));
         return systemIndexDescriptors;
     }
 

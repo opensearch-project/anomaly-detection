@@ -13,6 +13,7 @@ package org.opensearch.timeseries;
 
 import static org.apache.hc.core5.http.ContentType.APPLICATION_JSON;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.opensearch.cluster.node.DiscoveryNodeRole.BUILT_IN_ROLES;
 import static org.opensearch.core.xcontent.XContentParserUtils.ensureExpectedToken;
@@ -56,6 +57,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.util.Strings;
 import org.apache.lucene.search.TotalHits;
+import org.mockito.ArgumentCaptor;
 import org.opensearch.Version;
 import org.opensearch.action.admin.cluster.health.ClusterHealthResponse;
 import org.opensearch.action.admin.indices.create.CreateIndexRequest;
@@ -2548,5 +2550,48 @@ public class TestHelpers {
             forecastDataEndTime,
             horizonIndex
         );
+    }
+
+    /** Builds the metadata of a one-shard index. */
+    public static IndexMetadata.Builder indexMetadata(String name, boolean system) {
+        return IndexMetadata
+            .builder(name)
+            .settings(Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .system(system);
+    }
+
+    /** Builds a cluster state that holds the given indices. */
+    public static ClusterState clusterStateWith(IndexMetadata.Builder... indices) {
+        Metadata.Builder metadata = Metadata.builder();
+        for (IndexMetadata.Builder index : indices) {
+            metadata.put(index);
+        }
+        return ClusterState.builder(new ClusterName("test")).metadata(metadata).build();
+    }
+
+    /** Builds a search response with the given hits and aggregations, from the given number of shards. */
+    public static SearchResponse searchResponse(SearchHits hits, InternalAggregations aggregations, int shards) {
+        return new SearchResponse(
+            new InternalSearchResponse(hits, aggregations, null, null, false, null, 1),
+            null,
+            shards,
+            shards,
+            0,
+            5,
+            ShardSearchFailure.EMPTY_ARRAY,
+            SearchResponse.Clusters.EMPTY
+        );
+    }
+
+    /** Runs a call and returns the failure that it passes to its listener. */
+    @SuppressWarnings("unchecked")
+    public static <T> Exception failureOf(Consumer<ActionListener<T>> call) {
+        ActionListener<T> listener = mock(ActionListener.class);
+        call.accept(listener);
+        ArgumentCaptor<Exception> failure = ArgumentCaptor.forClass(Exception.class);
+        verify(listener).onFailure(failure.capture());
+        return failure.getValue();
     }
 }

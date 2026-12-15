@@ -12,6 +12,7 @@
 package org.opensearch.ad.transport.handler;
 
 import org.opensearch.ad.settings.AnomalyDetectorSettings;
+import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.timeseries.transport.handler.SearchHandler;
@@ -23,7 +24,20 @@ import org.opensearch.transport.client.Client;
  */
 public class ADSearchHandler extends SearchHandler {
 
-    public ADSearchHandler(Settings settings, ClusterService clusterService, Client client, PluginClient pluginClient) {
-        super(settings, clusterService, client, pluginClient, AnomalyDetectorSettings.AD_FILTER_BY_BACKEND_ROLES);
+    public ADSearchHandler(
+        Settings settings,
+        ClusterService clusterService,
+        Client client,
+        PluginClient pluginClient,
+        IndexNameExpressionResolver indexNameExpressionResolver
+    ) {
+        super(
+            settings,
+            clusterService,
+            client,
+            pluginClient,
+            indexNameExpressionResolver,
+            AnomalyDetectorSettings.AD_FILTER_BY_BACKEND_ROLES
+        );
     }
 }
