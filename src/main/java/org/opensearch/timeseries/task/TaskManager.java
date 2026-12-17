@@ -25,7 +25,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -73,9 +72,6 @@ import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.index.query.TermsQueryBuilder;
 import org.opensearch.index.reindex.DeleteByQueryAction;
 import org.opensearch.index.reindex.DeleteByQueryRequest;
-import org.opensearch.index.reindex.UpdateByQueryAction;
-import org.opensearch.index.reindex.UpdateByQueryRequest;
-import org.opensearch.script.Script;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.sort.SortOrder;
@@ -103,6 +99,7 @@ import org.opensearch.timeseries.settings.TimeSeriesSettings;
 import org.opensearch.timeseries.transport.JobResponse;
 import org.opensearch.timeseries.util.ExceptionUtil;
 import org.opensearch.timeseries.util.ParseUtils;
+import org.opensearch.timeseries.util.PartialUpdateByQuery;
 import org.opensearch.timeseries.util.RestHandlerUtils;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
@@ -385,8 +382,6 @@ public abstract class TaskManager<TaskCacheManagerType extends TaskCacheManager,
         TaskState initialState,
         ActionListener<T> listener
     ) {
-        UpdateByQueryRequest updateByQueryRequest = new UpdateByQueryRequest();
-        updateByQueryRequest.indices(stateIndex);
         BoolQueryBuilder query = new BoolQueryBuilder();
         query.filter(new TermQueryBuilder(configIdFieldName, config.getId()));
         query.filter(new TermQueryBuilder(TimeSeriesTask.IS_LATEST_FIELD, true));
@@ -395,12 +390,11 @@ public abstract class TaskManager<TaskCacheManagerType extends TaskCacheManager,
         // Real-time analysis will only reset the latest flag of previous real-time analyses.
         // Historical analysis will only reset the latest flag of previous historical analyses.
         query.filter(new TermsQueryBuilder(TimeSeriesTask.TASK_TYPE_FIELD, taskTypeToString(getTaskTypes(dateRange, runOnce))));
-        updateByQueryRequest.setQuery(query);
-        updateByQueryRequest.setRefresh(true);
-        String script = String.format(Locale.ROOT, "ctx._source.%s=%s;", TimeSeriesTask.IS_LATEST_FIELD, false);
-        updateByQueryRequest.setScript(new Script(script));
+        // Set is_latest=false with search + bulk partial updates instead of a Painless update_by_query,
+        // so this keeps working when Painless is disabled.
+        Map<String, Object> partialDoc = ImmutableMap.of(TimeSeriesTask.IS_LATEST_FIELD, false);
 
-        client.execute(UpdateByQueryAction.INSTANCE, updateByQueryRequest, ActionListener.wrap(r -> {
+        PartialUpdateByQuery.execute(client, threadPool, stateIndex, query, partialDoc, ActionListener.wrap(r -> {
             List<BulkItemResponse.Failure> bulkFailures = r.getBulkFailures();
             if (bulkFailures.isEmpty()) {
                 // Realtime AD coordinating node is chosen by job scheduler, we won't know it until realtime AD job
@@ -942,18 +936,15 @@ public abstract class TaskManager<TaskCacheManagerType extends TaskCacheManager,
     }
 
     protected void resetEntityTasksAsStopped(String configTaskId) {
-        UpdateByQueryRequest updateByQueryRequest = new UpdateByQueryRequest();
-        updateByQueryRequest.indices(stateIndex);
         BoolQueryBuilder query = new BoolQueryBuilder();
         query.filter(new TermQueryBuilder(TimeSeriesTask.PARENT_TASK_ID_FIELD, configTaskId));
         query.filter(new TermQueryBuilder(TimeSeriesTask.TASK_TYPE_FIELD, ADTaskType.HISTORICAL_HC_ENTITY.name()));
         query.filter(new TermsQueryBuilder(TimeSeriesTask.STATE_FIELD, NOT_ENDED_STATES));
-        updateByQueryRequest.setQuery(query);
-        updateByQueryRequest.setRefresh(true);
-        String script = String.format(Locale.ROOT, "ctx._source.%s='%s';", TimeSeriesTask.STATE_FIELD, TaskState.INACTIVE.name());
-        updateByQueryRequest.setScript(new Script(script));
+        // Set state=INACTIVE with search + bulk partial updates instead of a Painless update_by_query,
+        // so this keeps working when Painless is disabled.
+        Map<String, Object> partialDoc = ImmutableMap.of(TimeSeriesTask.STATE_FIELD, TaskState.INACTIVE.name());
 
-        client.execute(UpdateByQueryAction.INSTANCE, updateByQueryRequest, ActionListener.wrap(r -> {
+        PartialUpdateByQuery.execute(client, threadPool, stateIndex, query, partialDoc, ActionListener.wrap(r -> {
             List<BulkItemResponse.Failure> bulkFailures = r.getBulkFailures();
             if (ParseUtils.isNullOrEmpty(bulkFailures)) {
                 logger.debug("Updated {} child entity tasks state for config task {}", r.getUpdated(), configTaskId);
