@@ -41,7 +41,8 @@ import org.opensearch.transport.client.Client;
  * top-level fields (e.g. {@code ctx._source.is_latest=false}). This keeps plugin bookkeeping working
  * on clusters where Painless (or inline scripting) is disabled.
  *
- * It mirrors the default update_by_query semantics ({@code conflicts=abort}):
+ * It follows the default update_by_query semantics ({@code conflicts=abort}), except that a rejected scroll search
+ * fails the call instead of being retried:
  * <ul>
  *   <li>matching docs are read with a scroll sorted by {@code _doc} in batches of 1000, with
  *       {@code seq_no}/{@code primary_term};</li>
@@ -140,7 +141,8 @@ public final class PartialUpdateByQuery {
             .fetchSource(false);
         SearchRequest searchRequest = new SearchRequest(index).source(source).scroll(SCROLL_KEEP_ALIVE);
         Retry bulkRetry = new Retry(BackoffPolicy.exponentialBackoff(RETRY_BACKOFF_INITIAL_TIME, MAX_RETRIES), scheduler);
-        new Worker(client, bulkRetry, index, partialDoc, listener).start(searchRequest);
+        // notifyOnce: if the caller's handler throws, the failure path must not notify it a second time
+        new Worker(client, bulkRetry, index, partialDoc, ActionListener.notifyOnce(listener)).start(searchRequest);
     }
 
     private static final class Worker {
