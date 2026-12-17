@@ -14,6 +14,7 @@ package org.opensearch.ad.task;
 import static java.util.Collections.emptyMap;
 import static java.util.Collections.emptySet;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyFloat;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyMap;
@@ -21,6 +22,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -66,7 +68,9 @@ import org.opensearch.OpenSearchStatusException;
 import org.opensearch.Version;
 import org.opensearch.action.DocWriteRequest;
 import org.opensearch.action.DocWriteResponse;
+import org.opensearch.action.bulk.BulkAction;
 import org.opensearch.action.bulk.BulkItemResponse;
+import org.opensearch.action.bulk.BulkRequest;
 import org.opensearch.action.bulk.BulkResponse;
 import org.opensearch.action.delete.DeleteResponse;
 import org.opensearch.action.get.GetResponse;
@@ -74,6 +78,7 @@ import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.ShardSearchFailure;
+import org.opensearch.action.update.UpdateRequest;
 import org.opensearch.action.update.UpdateResponse;
 import org.opensearch.ad.ADTaskProfileRunner;
 import org.opensearch.ad.ExecuteADResultResponseRecorder;
@@ -116,6 +121,7 @@ import org.opensearch.index.engine.VersionConflictEngineException;
 import org.opensearch.index.get.GetResult;
 import org.opensearch.index.reindex.BulkByScrollResponse;
 import org.opensearch.index.reindex.DeleteByQueryAction;
+import org.opensearch.index.reindex.UpdateByQueryAction;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
 import org.opensearch.search.aggregations.InternalAggregations;
@@ -135,6 +141,7 @@ import org.opensearch.timeseries.model.DateRange;
 import org.opensearch.timeseries.model.Entity;
 import org.opensearch.timeseries.model.Job;
 import org.opensearch.timeseries.model.TaskState;
+import org.opensearch.timeseries.model.TimeSeriesTask;
 import org.opensearch.timeseries.settings.TimeSeriesSettings;
 import org.opensearch.timeseries.stats.InternalStatNames;
 import org.opensearch.timeseries.task.RealtimeTaskCache;
@@ -1191,10 +1198,19 @@ public class ADTaskManagerTests extends AbstractTimeSeriesTest {
             taskProfileResponseListener.onResponse(taskProfileResponse);
             return null;
         }).doAnswer(invocation -> {
-            ActionListener<BulkByScrollResponse> updateResponselistener = invocation.getArgument(2);
-            BulkByScrollResponse response = mock(BulkByScrollResponse.class);
-            when(response.getBulkFailures()).thenReturn(null);
-            updateResponselistener.onResponse(response);
+            // bulk of partial updates that resets child entity tasks as stopped
+            BulkRequest bulkRequest = invocation.getArgument(1);
+            ActionListener<BulkResponse> bulkResponselistener = invocation.getArgument(2);
+            BulkItemResponse[] items = new BulkItemResponse[bulkRequest.requests().size()];
+            for (int i = 0; i < items.length; i++) {
+                String id = bulkRequest.requests().get(i).id();
+                items[i] = new BulkItemResponse(
+                    i,
+                    DocWriteRequest.OpType.UPDATE,
+                    new UpdateResponse(new ShardId(DETECTION_STATE_INDEX, "", 0), id, 1L, 1L, 2L, DocWriteResponse.Result.UPDATED)
+                );
+            }
+            bulkResponselistener.onResponse(new BulkResponse(items, 1));
             return null;
         }).when(client).execute(any(), any(), any());
         when(nodeFilter.getEligibleDataNodes()).thenReturn(new DiscoveryNode[] { node1, node2 });
@@ -1691,5 +1707,122 @@ public class ADTaskManagerTests extends AbstractTimeSeriesTest {
         OpenSearchStatusException capturedException = exceptionCaptor.getValue();
         assertEquals("Failed to delete model", capturedException.getMessage());
         assertEquals(RestStatus.INTERNAL_SERVER_ERROR, capturedException.status());
+    }
+
+    private void mockLatestTaskSearchAndBulk(boolean conflict) {
+        doAnswer(invocation -> {
+            ActionListener<SearchResponse> listener = invocation.getArgument(1);
+            SearchHit hit = new SearchHit(0, "old-task", null, null);
+            hit.setSeqNo(5);
+            hit.setPrimaryTerm(1);
+            SearchHits searchHits = new SearchHits(new SearchHit[] { hit }, new TotalHits(1, TotalHits.Relation.EQUAL_TO), Float.NaN);
+            InternalSearchResponse response = new InternalSearchResponse(
+                searchHits,
+                InternalAggregations.EMPTY,
+                null,
+                null,
+                false,
+                null,
+                1
+            );
+            listener
+                .onResponse(
+                    new SearchResponse(response, "scroll-id", 1, 1, 0, 1, ShardSearchFailure.EMPTY_ARRAY, SearchResponse.Clusters.EMPTY)
+                );
+            return null;
+        }).when(client).search(any(), any());
+        doAnswer(invocation -> {
+            ActionListener<SearchResponse> listener = invocation.getArgument(1);
+            SearchHits searchHits = new SearchHits(new SearchHit[0], new TotalHits(0, TotalHits.Relation.EQUAL_TO), Float.NaN);
+            InternalSearchResponse response = new InternalSearchResponse(
+                searchHits,
+                InternalAggregations.EMPTY,
+                null,
+                null,
+                false,
+                null,
+                1
+            );
+            listener
+                .onResponse(
+                    new SearchResponse(response, "scroll-id", 1, 1, 0, 1, ShardSearchFailure.EMPTY_ARRAY, SearchResponse.Clusters.EMPTY)
+                );
+            return null;
+        }).when(client).searchScroll(any(), any());
+        doAnswer(invocation -> {
+            BulkRequest request = invocation.getArgument(1);
+            UpdateRequest update = (UpdateRequest) request.requests().get(0);
+            assertEquals("old-task", update.id());
+            assertEquals(5, update.ifSeqNo());
+            assertEquals(1, update.ifPrimaryTerm());
+            assertEquals(ImmutableMap.of(TimeSeriesTask.IS_LATEST_FIELD, false), update.doc().sourceAsMap());
+            assertNull(update.script());
+            ActionListener<BulkResponse> listener = invocation.getArgument(2);
+            ShardId shardId = new ShardId(DETECTION_STATE_INDEX, "", 0);
+            BulkItemResponse item = conflict
+                ? new BulkItemResponse(
+                    0,
+                    DocWriteRequest.OpType.UPDATE,
+                    new BulkItemResponse.Failure(
+                        DETECTION_STATE_INDEX,
+                        "old-task",
+                        new VersionConflictEngineException(shardId, "old-task", "test")
+                    )
+                )
+                : new BulkItemResponse(
+                    0,
+                    DocWriteRequest.OpType.UPDATE,
+                    new UpdateResponse(shardId, "old-task", 5L, 1L, 2L, DocWriteResponse.Result.UPDATED)
+                );
+            listener.onResponse(new BulkResponse(new BulkItemResponse[] { item }, 1));
+            return null;
+        }).when(client).execute(eq(BulkAction.INSTANCE), any(), any());
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testUpdateLatestFlagOfOldTasksAndCreateNewTaskWithoutScript() throws IOException {
+        AnomalyDetector detector = TestHelpers.randomAnomalyDetector(ImmutableList.of(randomFeature(true)));
+        ActionListener<JobResponse> listener = mock(ActionListener.class);
+        mockLatestTaskSearchAndBulk(false);
+        doNothing().when(adTaskManager).createNewTask(any(), any(), anyBoolean(), any(), any(), any(), any());
+
+        adTaskManager.updateLatestFlagOfOldTasksAndCreateNewTask(detector, null, false, null, TaskState.CREATED, listener);
+
+        ArgumentCaptor<SearchRequest> searchCaptor = ArgumentCaptor.forClass(SearchRequest.class);
+        verify(client).search(searchCaptor.capture(), any());
+        String query = searchCaptor.getValue().source().query().toString();
+        assertTrue(query, query.contains(TimeSeriesTask.IS_LATEST_FIELD));
+        assertTrue(query, query.contains(detector.getId()));
+        verify(client, never()).execute(eq(UpdateByQueryAction.INSTANCE), any(), any());
+        verify(adTaskManager, times(1)).createNewTask(eq(detector), any(), eq(false), any(), any(), eq(TaskState.CREATED), eq(listener));
+        verify(listener, never()).onFailure(any());
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testUpdateLatestFlagOfOldTasksAndCreateNewTaskWithVersionConflict() throws IOException {
+        AnomalyDetector detector = TestHelpers.randomAnomalyDetector(ImmutableList.of(randomFeature(true)));
+        ActionListener<JobResponse> listener = mock(ActionListener.class);
+        mockLatestTaskSearchAndBulk(true);
+
+        adTaskManager.updateLatestFlagOfOldTasksAndCreateNewTask(detector, null, false, null, TaskState.CREATED, listener);
+
+        verify(listener, times(1)).onFailure(any(VersionConflictEngineException.class));
+        verify(adTaskManager, never()).createNewTask(any(), any(), anyBoolean(), any(), any(), any(), any());
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testUpdateLatestFlagOfOldTasksAndCreateNewTaskWithSearchException() throws IOException {
+        AnomalyDetector detector = TestHelpers.randomAnomalyDetector(ImmutableList.of(randomFeature(true)));
+        ActionListener<JobResponse> listener = mock(ActionListener.class);
+        doAnswer(invocation -> {
+            ActionListener<SearchResponse> l = invocation.getArgument(1);
+            l.onFailure(new IndexNotFoundException(DETECTION_STATE_INDEX));
+            return null;
+        }).when(client).search(any(), any());
+
+        adTaskManager.updateLatestFlagOfOldTasksAndCreateNewTask(detector, null, false, null, TaskState.CREATED, listener);
+
+        verify(listener, times(1)).onFailure(any(IndexNotFoundException.class));
+        verify(adTaskManager, never()).createNewTask(any(), any(), anyBoolean(), any(), any(), any(), any());
     }
 }
